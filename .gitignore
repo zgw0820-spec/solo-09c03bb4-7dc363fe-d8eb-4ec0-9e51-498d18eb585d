@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.tmp
+*.log
+/tmp/
+/data/
+/.runtime-data/
+scripts/.last_e2e_report.json
+/gsb_last_e2e_report.json
+.pytest_cache/

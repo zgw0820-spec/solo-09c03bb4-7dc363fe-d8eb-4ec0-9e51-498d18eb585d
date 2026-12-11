@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>精简卷区段迁移 · 双网关存储运维控制台</title>
+<style>
+  :root {
+    --bg:#0b1020; --panel:#131a2e; --panel2:#18213a; --line:#26314f;
+    --txt:#e6ecff; --muted:#8fa0c8; --accent:#4f8cff; --ok:#22c55e;
+    --warn:#f59e0b; --bad:#ef4444; --old:#f59e0b; --new:#22c55e;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:"PingFang SC","Microsoft YaHei",system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+         background:radial-gradient(1200px 600px at 80% -10%,#16224a 0%,var(--bg) 55%); color:var(--txt); font-size:14px; }
+  a { color:#8ab4ff; }
+  header { display:flex; align-items:center; gap:14px; padding:14px 22px; border-bottom:1px solid var(--line);
+           background:rgba(10,15,32,.85); position:sticky; top:0; z-index:20; backdrop-filter:blur(8px); }
+  header h1 { font-size:17px; margin:0; font-weight:700; letter-spacing:.5px; }
+  header .sub { color:var(--muted); font-size:12px; margin-top:2px; }
+  .spacer { flex:1; }
+  .pill { display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:999px;
+          border:1px solid var(--line); background:var(--panel2); font-size:12px; color:var(--muted); }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--muted); box-shadow:0 0 0 3px rgba(255,255,255,.04); }
+  .dot.up { background:var(--ok); box-shadow:0 0 8px rgba(34,197,94,.8); }
+  .dot.down { background:var(--bad); box-shadow:0 0 8px rgba(239,68,68,.8); }
+  main { padding:18px 22px 60px; max-width:1500px; margin:0 auto; }
+  .grid { display:grid; gap:14px; }
+  .cards { grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); }
+  .cols { grid-template-columns: 1.25fr 1fr; align-items:start; }
+  @media (max-width:1080px){ .cols{ grid-template-columns:1fr; } }
+  .card { background:linear-gradient(180deg,var(--panel) 0%,#111830 100%); border:1px solid var(--line);
+          border-radius:14px; padding:16px; box-shadow:0 8px 24px rgba(0,0,0,.25); }
+  .card h2 { margin:0 0 12px; font-size:14px; display:flex; align-items:center; gap:8px; color:#cdd9ff; }
+  .card h2 .tag { font-size:11px; color:var(--muted); font-weight:400; }
+  .metric { }
+  .metric .v { font-size:26px; font-weight:800; font-variant-numeric:tabular-nums; line-height:1.1; }
+  .metric .k { color:var(--muted); font-size:12px; margin-top:4px; }
+  .v.ok{color:var(--ok)} .v.bad{color:var(--bad)} .v.warn{color:var(--warn)} .v.acc{color:var(--accent)}
+  .badge { display:inline-block; padding:3px 12px; border-radius:8px; font-weight:800; font-size:15px; letter-spacing:1px; }
+  .badge.old { background:rgba(245,158,11,.16); color:#ffc46b; border:1px solid rgba(245,158,11,.5); }
+  .badge.new { background:rgba(34,197,94,.16); color:#6ee7a0; border:1px solid rgba(34,197,94,.5); }
+  .badge.switching { background:rgba(79,140,255,.18); color:#9cc2ff; border:1px solid rgba(79,140,255,.55); animation:pulse 1s infinite; }
+  .badge.serving { background:rgba(143,160,200,.12); color:var(--muted); border:1px solid var(--line); }
+  @keyframes pulse { 50%{ opacity:.55; } }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th,td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { color:var(--muted); font-weight:600; font-size:11.5px; }
+  td.num,th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  .seg-row:hover { background:rgba(79,140,255,.07); }
+  .vol-chip { display:inline-flex; align-items:center; gap:6px; font-weight:700; }
+  .swatch { width:10px; height:10px; border-radius:3px; display:inline-block; }
+  .map-wrap { overflow:auto; padding-bottom:6px; }
+  .block-map { display:grid; grid-template-columns:repeat(32,1fr); gap:2px; min-width:520px; }
+  .blk { aspect-ratio:1; border-radius:2px; background:var(--free-color); border:1px solid rgba(255,255,255,.05); cursor:default; }
+  .blk:hover { outline:2px solid #fff; outline-offset:-1px; z-index:2; position:relative; }
+  .legend { display:flex; flex-wrap:wrap; gap:12px; margin-top:10px; color:var(--muted); font-size:12px; }
+  .ext-list { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+  .ext { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:11.5px; padding:3px 8px;
+         border-radius:6px; background:var(--panel2); border:1px solid var(--line); color:#b9c7ee; }
+  form .row { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:10px; }
+  label.fld { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--muted); flex:1; min-width:110px; }
+  input,select { background:#0d1428; border:1px solid var(--line); color:var(--txt); border-radius:8px;
+                 padding:8px 10px; font-size:13px; outline:none; width:100%; }
+  input:focus,select:focus { border-color:var(--accent); box-shadow:0 0 0 3px rgba(79,140,255,.18); }
+  .seg-tabs { display:flex; gap:6px; }
+  .seg-tabs button { flex:1; }
+  button { cursor:pointer; border-radius:9px; border:1px solid var(--line); background:var(--panel2);
+           color:var(--txt); padding:9px 14px; font-size:13px; font-weight:600; transition:.15s; }
+  button:hover:not(:disabled) { border-color:var(--accent); transform:translateY(-1px); }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  button.primary { background:linear-gradient(180deg,#3b7bff,#2f66e0); border-color:#4f8cff; color:#fff; }
+  button.ok { background:linear-gradient(180deg,#1fb856,#16a34a); border-color:#22c55e; color:#04140a; }
+  button.warn { background:linear-gradient(180deg,#f59e0b,#d97706); border-color:#f59e0b; color:#1a1002; }
+  button.danger { background:linear-gradient(180deg,#e5484d,#c93a3f); border-color:#ef4444; color:#fff; }
+  .btn-row { display:flex; gap:10px; flex-wrap:wrap; }
+  #result { margin-top:12px; border-radius:10px; padding:10px 12px; font-size:12.5px; white-space:pre-wrap;
+            word-break:break-all; display:none; max-height:260px; overflow:auto; font-family:ui-monospace,Menlo,Consolas,monospace; }
+  #result.show { display:block; }
+  #result.ok { background:rgba(34,197,94,.1); border:1px solid rgba(34,197,94,.4); color:#a7f3c8; }
+  #result.bad { background:rgba(239,68,68,.1); border:1px solid rgba(239,68,68,.4); color:#fecaca; }
+  .checkline { display:flex; justify-content:space-between; gap:8px; padding:6px 0; border-bottom:1px dashed var(--line); font-size:12.5px; }
+  .checkline:last-child{ border-bottom:none; }
+  .pass{color:var(--ok); font-weight:700;} .fail{color:var(--bad); font-weight:700;}
+  .muted{color:var(--muted);}
+  .toast { position:fixed; right:22px; bottom:22px; z-index:50; display:flex; flex-direction:column; gap:8px; }
+  .toast div { background:var(--panel2); border:1px solid var(--line); border-left:4px solid var(--accent);
+               padding:10px 14px; border-radius:10px; box-shadow:0 10px 30px rgba(0,0,0,.45); max-width:420px; font-size:13px; }
+  .toast div.ok{ border-left-color:var(--ok); } .toast div.bad{ border-left-color:var(--bad); }
+  details { margin-top:10px; }
+  details summary { cursor:pointer; color:var(--muted); font-size:12.5px; }
+  pre.api { background:#0a1122; border:1px solid var(--line); border-radius:10px; padding:10px; font-size:11.5px;
+            overflow:auto; color:#a9b9e6; }
+  .spin { display:inline-block; width:12px; height:12px; border:2px solid rgba(255,255,255,.3);
+          border-top-color:#fff; border-radius:50%; animation:rot .8s linear infinite; vertical-align:-2px; }
+  @keyframes rot { to { transform:rotate(360deg); } }
+  .report-box { font-size:12.5px; }
+  .kv { display:grid; grid-template-columns:auto 1fr; gap:3px 12px; }
+  .kv .k{ color:var(--muted); }
+  footer { color:var(--muted); font-size:11.5px; text-align:center; padding:20px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>🗄️ 精简逻辑卷区段迁移控制台</h1>
+    <div class="sub">双网关 · 旧库→新库不停机切流 · 队列按号去重重放核对 · 物理块零重叠</div>
+  </div>
+  <div class="spacer"></div>
+  <span class="pill" id="gw-pill">网关 <b id="gw-id">--</b></span>
+  <span class="pill"><span class="dot" id="dot-mq"></span>MQ/协调</span>
+  <span class="pill"><span class="dot" id="dot-old"></span>旧库</span>
+  <span class="pill"><span class="dot" id="dot-new"></span>新库</span>
+  <span class="pill"><span class="dot" id="dot-client"></span>压测客户端</span>
+  <span class="pill" id="clock">--:--:--</span>
+</header>
+
+<main class="grid">
+  <!-- Status cards -->
+  <section class="grid cards" id="cards">
+    <div class="card metric">
+      <div class="k">当前主库（流量路由）</div>
+      <div style="margin-top:8px"><span class="badge old" id="primary-badge">旧库 OLD</span></div>
+      <div class="k" id="epoch-line">epoch -</div>
+    </div>
+    <div class="card metric">
+      <div class="k">切流状态</div>
+      <div style="margin-top:8px"><span class="badge serving" id="phase-badge">serving</span></div>
+      <div class="k" id="switch-line">最近切换 -</div>
+    </div>
+    <div class="card metric"><div class="v acc" id="m-requests">0</div><div class="k">受理请求总数（两网关汇总）</div></div>
+    <div class="card metric"><div class="v ok" id="m-ok">0</div><div class="k">成功返回（含幂等重试）</div></div>
+    <div class="card metric"><div class="v bad" id="m-fail">0</div><div class="k">失败数 = 拒收 <span id="m-rej">0</span> + 系统错误 <span id="m-err">0</span></div></div>
+    <div class="card metric"><div class="v warn" id="m-replay">0</div><div class="k">同号同参幂等重试命中</div></div>
+    <div class="card metric"><div class="v" id="m-seq" style="color:#c4b5fd">42</div><div class="k">最大生效变更号 / 队列 <span id="m-qlen">0</span> 条</div></div>
+    <div class="card metric"><div class="v" id="m-diff" style="color:var(--ok)">0</div><div class="k">核对差额（主库 vs 基线+队列重放）</div></div>
+  </section>
+
+  <div class="grid cols">
+    <!-- Left column: pool map + segments -->
+    <div class="grid">
+      <div class="card">
+        <h2>🧱 预置池物理块图 <span class="tag" id="pool-tag">容量 - · 已用 - · 空闲 -</span></h2>
+        <div class="map-wrap"><div class="block-map" id="block-map"></div></div>
+        <div class="legend" id="legend"></div>
+        <h2 style="margin-top:16px">🕳️ 空闲连续物理区段</h2>
+        <div class="ext-list" id="free-exts"></div>
+      </div>
+      <div class="card">
+        <h2>📑 各卷合并区段 <span class="tag">逻辑区间 → 物理区间（自动合并同邻接）</span></h2>
+        <div style="overflow:auto;max-height:430px">
+          <table id="seg-table">
+            <thead><tr><th>卷</th><th>逻辑起始</th><th class="num">块数</th>
+              <th>逻辑区间</th><th>物理起始</th><th>物理区间</th><th class="num">长度</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Right column: operations + switching + stress + reconcile -->
+    <div class="grid">
+      <div class="card">
+        <h2>✍️ 手动读写 <span class="tag">写入经当前主库受理，自动发号入队</span></h2>
+        <form id="op-form" onsubmit="return submitOp(event)">
+          <div class="row seg-tabs">
+            <button type="button" id="kind-alloc" class="primary" onclick="setKind('alloc')">分配 alloc</button>
+            <button type="button" id="kind-free" onclick="setKind('free')">回收 free（挖洞/跨段）</button>
+          </div>
+          <div class="row">
+            <label class="fld">卷号
+              <select id="f-volume"><option value="1">卷 1</option><option value="2">卷 2</option>
+                <option value="3">卷 3</option><option value="4">卷 4</option></select>
+            </label>
+            <label class="fld">非负逻辑起始块
+              <input id="f-ls" type="number" min="0" step="1" value="32" required></label>
+            <label class="fld">正块数
+              <input id="f-len" type="number" min="1" step="1" value="4" required></label>
+          </div>
+          <div class="row">
+            <label class="fld" style="flex:2">请求号（留空自动生成；同号同参重试回原结果）
+              <input id="f-req" type="text" placeholder="例如 manual-20261210-001"></label>
+            <label class="fld" style="flex:0 0 130px; justify-content:flex-end">
+              <button type="submit" class="primary" id="op-submit" style="width:100%">提交受理</button>
+            </label>
+          </div>
+        </form>
+        <div id="result"></div>
+      </div>
+
+      <div class="card">
+        <h2>🔀 切流控制 <span class="tag">栅栏→追平→翻转，并发在途请求自动改道</span></h2>
+        <div class="btn-row">
+          <button class="ok" id="btn-cut" onclick="admin('cutover')">切到新库 NEW</button>
+          <button class="warn" id="btn-roll" onclick="admin('rollback')">完成前回退旧库 OLD</button>
+          <button onclick="refresh()">立即刷新</button>
+        </div>
+        <div id="switch-result" class="checkline muted" style="margin-top:10px">尚未执行切流操作（自动压测场景会在混发中自动完成 切新→回退→再切新）。</div>
+      </div>
+
+      <div class="card">
+        <h2>🚀 并发压测与端到端核对 <span class="tag">6 容器中的 client 容器执行</span></h2>
+        <div class="btn-row">
+          <button class="primary" id="btn-stress" onclick="startStress()">运行混发压测（分配+挖洞回收+重试+切库/回退）</button>
+          <button onclick="loadReport()">查看最近报告</button>
+        </div>
+        <div id="stress-status" class="checkline muted" style="margin-top:10px">压测客户端：待机（容器启动后会自动运行一次完整场景）。</div>
+        <div id="report" class="report-box"></div>
+      </div>
+
+      <div class="card">
+        <h2>⚖️ 核对明细 <span class="tag">主库合并区段/已用物理块 vs 预置基线按号去重重放队列</span></h2>
+        <div id="recon-lines"></div>
+        <details>
+          <summary>API 与契约说明</summary>
+          <pre class="api">POST /api/ops
+  {"request_id":"r-1","kind":"alloc","volume_id":1,"logical_start":0,"length":4}
+  {"request_id":"r-2","kind":"free","volume_id":1,"logical_start":0,"length":8}
+GET  /api/dashboard        本页全部数据
+GET  /api/state?role=primary|old|new
+POST /api/admin/cutover    旧库 → 新库（栅栏+追平+翻转）
+POST /api/admin/rollback   新库 → 旧库
+POST /api/stress/start     触发 client 混发场景
+GET  /api/stress/report    场景报告（含全部不变量断言）
+变更号：全局递增、&gt; 历史高水位 42、两库唯一（MQ 发号器）
+拒收：不发号、不推队列；同请求号同参数重试返回原结果</pre>
+        </details>
+      </div>
+    </div>
+  </div>
+</main>
+<div class="toast" id="toast"></div>
+<footer>GSB storage migration platform · Python stdlib · Docker Compose 六容器：gw1 / gw2 / olddb / newdb / mq / client</footer>
+
+<script>
+const VOL_COLORS = {1:'#3b82f6',2:'#10b981',3:'#f59e0b',4:'#ef4444'};
+let currentKind = 'alloc';
+let lastDash = null;
+let stressTimer = null;
+
+function toast(msg, kind='') {
+  const box = document.getElementById('toast');
+  const el = document.createElement('div');
+  el.className = kind; el.textContent = msg;
+  box.appendChild(el);
+  setTimeout(()=>el.remove(), 6000);
+}
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  let j = null;
+  try { j = await r.json(); } catch(e) { j = {ok:false, message:'非 JSON 响应 '+r.status}; }
+  return {status:r.status, body:j};
+}
+function setKind(k) {
+  currentKind = k;
+  document.getElementById('kind-alloc').className = k==='alloc' ? 'primary' : '';
+  document.getElementById('kind-free').className = k==='free' ? 'primary' : '';
+  document.getElementById('f-ls').value = k==='alloc' ? 32 : 0;
+  document.getElementById('f-len').value = k==='alloc' ? 4 : 4;
+}
+function showResult(el, ok, text) {
+  el.className = 'show ' + (ok?'ok':'bad');
+  el.textContent = text;
+}
+
+async function submitOp(ev) {
+  ev.preventDefault();
+  const btn = document.getElementById('op-submit');
+  btn.disabled = true; btn.textContent = '受理中…';
+  const payload = {
+    kind: currentKind,
+    volume_id: parseInt(document.getElementById('f-volume').value,10),
+    logical_start: parseInt(document.getElementById('f-ls').value,10),
+    length: parseInt(document.getElementById('f-len').value,10),
+  };
+  const req = document.getElementById('f-req').value.trim();
+  if (req) payload.request_id = req;
+  const resBox = document.getElementById('result');
+  try {
+    const {status, body} = await api('/api/ops', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    const lines = [
+      `HTTP ${status}  ${body.ok ? '✅ 生效' : '⛔ 拒收'}  code=${body.code||'-'}`,
+      body.change_seq ? `变更号 change_seq = ${body.change_seq}（路由主库=${body.routed_primary} epoch=${body.epoch}${body.idempotent_replay?'，幂等重放':''}）` : '',
+      body.message ? `说明：${body.message}` : '',
+      body.physical_start !== undefined ? `物理起始块 = ${body.physical_start}` : '',
+      body.cross_segment ? `跨段回收：覆盖 ${body.overlapped_segments} 个区段，释放物理块 ${body.freed_blocks}` : '',
+      body.merge_count ? `自动合并 ${body.merge_count} 次：${JSON.stringify(body.merged)}` : '',
+      body.segments_after ? `卷 ${payload.volume_id} 合并后区段：\n` + body.segments_after.map(s=>`  [逻辑 ${s.ls}, ${s.ls+s.len}) → 物理 [${s.ps}, ${s.ps+s.len}) 长度 ${s.len}`).join('\n') : '',
+    ].filter(Boolean).join('\n');
+    showResult(resBox, !!body.ok, lines);
+    toast(body.ok ? `受理成功，变更号 ${body.change_seq||''}` : `请求被拒收：${body.code}`, body.ok?'ok':'bad');
+    refresh();
+  } catch(e) {
+    showResult(resBox, false, '请求失败：'+e);
+    toast('请求失败：'+e, 'bad');
+  } finally {
+    btn.disabled = false; btn.textContent = '提交受理';
+  }
+  return false;
+}
+
+async function admin(action) {
+  const word = action==='cutover' ? '切到新库 NEW（旧库将被栅栏冻结）' : '回退到旧库 OLD（旧库续接全部已确认变更）';
+  if (!confirm('确认执行：'+word+' ?\n并发流量无需暂停，在途请求会自动改道。')) return;
+  const btns = [document.getElementById('btn-cut'), document.getElementById('btn-roll')];
+  btns.forEach(b=>b.disabled=true);
+  const line = document.getElementById('switch-result');
+  line.className = 'checkline'; line.innerHTML = '<span><span class="spin"></span> 正在执行 '+action+' …</span>';
+  try {
+    const {status, body} = await api('/api/admin/'+action, {method:'POST'});
+    const ok = body.ok;
+    line.className = 'checkline ' + (ok?'pass':'fail');
+    line.textContent = ok
+      ? `✅ ${action} 完成：${body.mode?('主库='+body.mode.primary+' epoch='+body.mode.epoch):''}，耗时 ${body.duration_ms??'-'}ms，栅栏变更号=${body.fence_seq??'-'}，备库追平至=${body.standby_applied_seq??'-'}${body.already?'（已是目标状态，幂等返回）':''}`
+      : `❌ ${action} 失败：${body.error||body.message||status}`;
+    toast((ok?'切流成功：':'切流失败：')+(body.error||body.mode?.primary||status), ok?'ok':'bad');
+    refresh();
+  } catch(e) {
+    line.className = 'checkline fail'; line.textContent = '❌ '+action+' 请求异常：'+e;
+    toast('切流请求异常：'+e, 'bad');
+  } finally { btns.forEach(b=>b.disabled=false); }
+}
+
+async function startStress() {
+  const btn = document.getElementById('btn-stress');
+  btn.disabled = true; btn.innerHTML = '<span class="spin"></span> 场景运行中…';
+  try {
+    const {status, body} = await api('/api/stress/start', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    if (status===409 || body.code==='RUNNING') { toast('压测场景已在运行中', ''); }
+    else if (!body.started && !body.ok) { toast('启动压测失败：'+(body.message||status), 'bad'); btn.disabled=false; btn.textContent='运行混发压测'; return; }
+    toast('压测场景已启动，混发与切流进行中…', 'ok');
+    pollStress();
+  } catch(e) { toast('启动压测异常：'+e, 'bad'); btn.disabled=false; btn.textContent='运行混发压测（分配+挖洞回收+重试+切库/回退）'; }
+}
+async function pollStress() {
+  clearInterval(stressTimer);
+  stressTimer = setInterval(async ()=>{
+    try {
+      const {body:st} = await api('/api/stress/status');
+      const el = document.getElementById('stress-status');
+      if (st.running) {
+        el.className='checkline muted';
+        el.innerHTML = `<span><span class="spin"></span> 场景运行中 run=${st.run_id||'-'} 已完成首批操作 ${st.progress??'-'} …</span>`;
+      } else {
+        clearInterval(stressTimer);
+        document.getElementById('btn-stress').disabled=false;
+        document.getElementById('btn-stress').textContent='重新运行混发压测';
+        el.className='checkline pass'; el.textContent='✅ 场景运行结束，正在载入报告…';
+        await loadReport(); refresh();
+      }
+    } catch(e) { /* keep polling */ }
+  }, 1500);
+}
+async function loadReport() {
+  const box = document.getElementById('report');
+  box.innerHTML = '<div class="muted">加载报告…</div>';
+  try {
+    const {status, body} = await api('/api/stress/report');
+    if (status!==200 || !body || (!body.ok && !body.checks)) { box.innerHTML='<div class="muted">暂无报告（client 容器启动后会自动运行）。</div>'; return; }
+    renderReport(body);
+  } catch(e) { box.innerHTML = '<div class="fail">报告加载失败：'+e+'</div>'; }
+}
+function renderReport(r) {
+  const c = r.counters||{};
+  const checks = (r.checks||[]).map(ch=>`<div class="checkline"><span>${ch.pass?'✅':'❌'} ${ch.name}</span><span class="${ch.pass?'pass':'fail'}">${ch.pass?'PASS':'FAIL'}${ch.detail!==undefined?' · '+ch.detail:''}</span></div>`).join('');
+  const sw = (r.switches||[]).map(s=>`<div class="checkline"><span>${s.ok?'✅':'❌'} ${s.name||''}</span><span class="${s.ok?'pass':'fail'}">${s.duration_ms??'-'}ms ${s.error?('· '+s.error):''}</span></div>`).join('');
+  const rec = r.reconcile||{};
+  document.getElementById('report').innerHTML = `
+    <div class="checkline"><span>场景结果</span><span class="${r.ok?'pass':'fail'}">${r.ok?'全部不变量通过 OK':'存在失败 FAIL'}</span></div>
+    <div class="kv" style="margin:8px 0">
+      <span class="k">run_id</span><span>${r.run_id||'-'}（seed ${r.seed??'-'}）</span>
+      <span class="k">首批操作 / 线程</span><span>${c.first_ops??'-'} / ${c.workers??'-'}</span>
+      <span class="k">有效变更 / 拒收</span><span>${c.effective??'-'} / ${c.rejected??'-'}</span>
+      <span class="k">重试 / 不一致</span><span>${c.retries??'-'} / <b class="${c.retry_mismatches? 'fail':'pass'}">${c.retry_mismatches??'-'}</b></span>
+      <span class="k">系统错误 / 切窗错误</span><span><b class="${(c.system_errors||c.switch_window_errors)?'fail':'pass'}">${c.system_errors??'-'} / ${c.switch_window_errors??'-'}</b></span>
+      <span class="k">挖洞/跨段/整段回收</span><span>${c.middle_hole??0} / ${c.cross_segment??0} / ${c.whole_free??0}</span>
+      <span class="k">合并/拆分/复用已释放块</span><span>${c.merges??0} / ${c.splits??0} / ${c.reused_blocks??0}</span>
+      <span class="k">核对差额 / 重叠块</span><span><b class="${rec.diff===0?'pass':'fail'}">${rec.diff??'-'} / ${rec.overlap_blocks??'-'}</b></span>
+      <span class="k">变更号区间</span><span>${rec.seq_min??'-'}..${rec.seq_max??'-'} 连续=${rec.contiguous?'是':'否'} 唯一=${rec.unique?'是':'否'}</span>
+    </div>
+    <details open><summary>断言明细（${(r.checks||[]).length}）</summary>${checks}</details>
+    <details open><summary>切流记录（${(r.switches||[]).length}）</summary>${sw}</details>`;
+}
+
+function renderDash(d) {
+  lastDash = d;
+  document.getElementById('gw-id').textContent = d.gateway;
+  document.getElementById('clock').textContent = new Date(d.server_time*1000).toLocaleTimeString('zh-CN',{hour12:false});
+  setDot('dot-mq', d.health?.mq?.ok); setDot('dot-old', d.health?.olddb?.ok);
+  setDot('dot-new', d.health?.newdb?.ok); setDot('dot-client', d.health?.client?.ok);
+
+  const mode = d.mode||{};
+  const pb = document.getElementById('primary-badge');
+  pb.textContent = mode.primary==='new' ? '新库 NEW' : '旧库 OLD';
+  pb.className = 'badge ' + (mode.primary==='new'?'new':'old');
+  document.getElementById('epoch-line').textContent = `epoch ${mode.epoch} · 路由依据 MQ 控制面`;
+  const ph = document.getElementById('phase-badge');
+  ph.textContent = mode.phase || 'serving';
+  ph.className = 'badge ' + (mode.phase==='switching'?'switching':'serving');
+  const sw = (d.stats?.switches||[]).slice(-1)[0];
+  document.getElementById('switch-line').textContent = sw
+    ? `最近：${sw.name} ${sw.ok?'成功':'失败'} ${sw.duration_ms??''}ms`
+    : '最近切换 -';
+
+  const st = d.stats||{};
+  document.getElementById('m-requests').textContent = st.requests_total||0;
+  document.getElementById('m-ok').textContent = st.ok_total||0;
+  const rej = st.rejected_total||0, err = st.error_total||0, rep = st.idem_replays||0;
+  document.getElementById('m-rej').textContent = rej;
+  document.getElementById('m-err').textContent = err;
+  const failEl = document.getElementById('m-fail');
+  failEl.textContent = rej + err;
+  failEl.className = 'v ' + ((rej+err)>0?'bad':'ok');
+  document.getElementById('m-replay').textContent = rep;
+  document.getElementById('m-seq').textContent = d.queue?.max_seq ?? 42;
+  document.getElementById('m-qlen').textContent = d.queue?.count ?? 0;
+
+  const rec = d.reconcile?.primary;
+  const diffEl = document.getElementById('m-diff');
+  if (rec) {
+    diffEl.textContent = rec.diff;
+    diffEl.className = 'v ' + (rec.match && rec.ok ? 'ok' : 'bad');
+  } else { diffEl.textContent='-'; diffEl.className='v warn'; }
+
+  const p = d.primary||{};
+  document.getElementById('pool-tag').textContent =
+    `容量 ${p.capacity??'-'} · 已用 ${p.used_blocks??'-'} · 空闲 ${p.free_blocks??'-'} · 重叠 ${p.overlap_count??0}`;
+  renderMap(d);
+  renderExtents(p.free_extents||[]);
+  renderSegments(d);
+  renderRecon(d);
+}
+function setDot(id, ok) { const el=document.getElementById(id); el.className='dot '+(ok?'up':'down'); }
+
+function renderMap(d) {
+  const cap = d.primary?.capacity || d.baseline?.capacity || 256;
+  const owner = new Array(cap).fill(null);
+  const vols = d.primary?.volumes || d.baseline?.volumes || {};
+  for (const [vid, segs] of Object.entries(vols)) {
+    for (const s of segs) {
+      for (let b=s.ps; b<s.ps+s.len && b<cap; b++) owner[b]=Number(vid);
+    }
+  }
+  const map = document.getElementById('block-map');
+  if (map.children.length !== cap) {
+    map.innerHTML='';
+    for (let i=0;i<cap;i++){ const c=document.createElement('div'); c.className='blk'; map.appendChild(c); }
+  }
+  for (let i=0;i<cap;i++){
+    const c=map.children[i], v=owner[i];
+    c.style.background = v ? VOL_COLORS[v]||'#999' : 'var(--free-color)';
+    c.title = v ? `物理块 ${i} → 卷 ${v}` : `物理块 ${i} → 空闲`;
+  }
+  const legend = document.getElementById('legend');
+  legend.innerHTML = Object.entries(VOL_COLORS).map(([v,col])=>
+    `<span><span class="swatch" style="background:${col}"></span> 卷 ${v}</span>`).join('')
+    + `<span><span class="swatch" style="background:var(--free-color);border:1px solid var(--line)"></span> 空闲块</span>`
+    + `<span class="muted">（每格 1 物理块 = 4KiB，悬停查看归属）</span>`;
+}
+function renderExtents(exts) {
+  const box = document.getElementById('free-exts');
+  if (!exts.length) { box.innerHTML='<span class="muted">无连续空闲区段</span>'; return; }
+  box.innerHTML = exts.map(e=>`<span class="ext">[${e.start}, ${e.start+e.len}) × ${e.len}</span>`).join('');
+}
+function renderSegments(d) {
+  const tb = document.querySelector('#seg-table tbody');
+  const vols = d.primary?.volumes || {};
+  const rows = [];
+  for (const [vid, segs] of Object.entries(vols).sort((a,b)=>Number(a[0])-Number(b[0]))) {
+    const arr = [...segs].sort((a,b)=>a.ls-b.ls);
+    if (!arr.length) rows.push(`<tr><td><span class="vol-chip"><span class="swatch" style="background:${VOL_COLORS[vid]}"></span>卷 ${vid}</span></td><td colspan="6" class="muted">（已全部回收，无区段）</td></tr>`);
+    for (const s of arr) {
+      rows.push(`<tr class="seg-row">
+        <td><span class="vol-chip"><span class="swatch" style="background:${VOL_COLORS[vid]}"></span>卷 ${vid}</span></td>
+        <td class="num">${s.ls}</td><td class="num">${s.len}</td>
+        <td>[${s.ls}, ${s.ls+s.len})</td>
+        <td class="num">${s.ps}</td><td>[${s.ps}, ${s.ps+s.len})</td>
+        <td class="num">${s.len}</td></tr>`);
+    }
+  }
+  tb.innerHTML = rows.join('') || '<tr><td colspan="7" class="muted">加载中…</td></tr>';
+}
+function renderRecon(d) {
+  const box = document.getElementById('recon-lines');
+  const items = [];
+  for (const role of ['primary','old','new']) {
+    const r = d.reconcile?.[role];
+    if (!r) { items.push(`<div class="checkline"><span>${role} 库重放核对</span><span class="muted">不可用</span></div>`); continue; }
+    const label = role==='primary' ? `主库(${d.primary_role})` : (role==='old'?'旧库':'新库');
+    const good = r.match && r.ok;
+    items.push(`<div class="checkline"><span>${good?'✅':'❌'} ${label}：合并区段一致=${r.segments_equal}，已用块 ${r.used_blocks_actual}/${r.used_blocks_expected}，重叠=${r.overlap_count}，命令重放分歧=${(r.command_replay_mismatches||[]).length}</span>
+      <span class="${good?'pass':'fail'}">差额 ${r.diff}</span></div>`);
+  }
+  const q = d.queue||{};
+  items.push(`<div class="checkline"><span>队列按号去重重放：应用 ${d.reconcile?.primary?.replay_applied_count??'-'} 条事件（队列 ${q.count??0} 条）</span><span class="muted">基线历史高水位 42</span></div>`);
+  box.innerHTML = items.join('');
+}
+
+async function refresh() {
+  try {
+    const {body} = await api('/api/dashboard');
+    if (body && body.ok) renderDash(body);
+  } catch(e) { /* network blip; next tick */ }
+}
+refresh();
+setInterval(refresh, 2000);
+// On load, if a run is active, start polling; otherwise load last report.
+api('/api/stress/status').then(({body:st})=>{ if (st&&st.running) pollStress(); else loadReport(); }).catch(()=>{});
+</script>
+</body>
+</html>

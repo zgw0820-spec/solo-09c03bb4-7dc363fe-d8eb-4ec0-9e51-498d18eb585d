@@ -1,0 +1,221 @@
+# GSB storage-pool migration platform — six independent containers:
+#   mq      : message queue + global seq allocator + cutover coordinator + idem
+#   olddb   : legacy database (preset pool / volumes / history high-water 42)
+#   newdb   : new database (baseline copy, queue-replica, cutover target)
+#   gw1/gw2 : two stateless gateways serving the web console + API
+#   client  : concurrent mixed workload + cutover/rollback scenario + report
+#
+# Quick start:
+#   docker compose up --build -d
+#   open http://localhost:8080/    (gw1 console; gw2 at http://localhost:8081/)
+#   cat the scenario report:  curl -s http://localhost:8200/report | less
+#   docker compose logs -f client   # watch the automatic scenario run
+#
+# The client container runs the full scenario once automatically on boot.
+# Re-run from the console button or:  curl -X POST http://localhost:8200/run
+
+version: "3.8"
+
+name: gsb-storage-migration
+
+services:
+  mq:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gsb-storage-platform:latest
+    container_name: gsb-mq
+    command: ["python", "-m", "services.mq.server"]
+    environment:
+      MQ_HOST: "0.0.0.0"
+      MQ_PORT: "9000"
+      MQ_DATA_DIR: "/data/mq"
+      MQ_SEQ_START: "43"
+      OLDDB_URL: "http://olddb:8101"
+      NEWDB_URL: "http://newdb:8102"
+      SWITCH_DRAIN_TIMEOUT: "30"
+    volumes:
+      - mq-data:/data/mq
+    ports:
+      - "9000:9000"
+    networks: [gsbnet]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:9000/health',timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 3s
+    restart: on-failure
+
+  olddb:
+    image: gsb-storage-platform:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: gsb-olddb
+    command: ["python", "-m", "services.db.server"]
+    environment:
+      DB_ROLE: "old"
+      DB_HOST: "0.0.0.0"
+      DB_PORT: "8101"
+      DB_DATA_DIR: "/data/db"
+      MQ_URL: "http://mq:9000"
+      DB_CONSUME_INTERVAL: "0.05"
+    volumes:
+      - old-data:/data/db
+    ports:
+      - "8101:8101"
+    networks: [gsbnet]
+    depends_on:
+      mq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8101/health',timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 3s
+    restart: on-failure
+
+  newdb:
+    image: gsb-storage-platform:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: gsb-newdb
+    command: ["python", "-m", "services.db.server"]
+    environment:
+      DB_ROLE: "new"
+      DB_HOST: "0.0.0.0"
+      DB_PORT: "8102"
+      DB_DATA_DIR: "/data/db"
+      MQ_URL: "http://mq:9000"
+      DB_CONSUME_INTERVAL: "0.05"
+    volumes:
+      - new-data:/data/db
+    ports:
+      - "8102:8102"
+    networks: [gsbnet]
+    depends_on:
+      mq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8102/health',timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 3s
+    restart: on-failure
+
+  gw1:
+    image: gsb-storage-platform:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: gsb-gw1
+    command: ["python", "-m", "services.gateway.server"]
+    environment:
+      GW_ID: "gw1"
+      GW_HOST: "0.0.0.0"
+      GW_PORT: "8080"
+      MQ_URL: "http://mq:9000"
+      OLDDB_URL: "http://olddb:8101"
+      NEWDB_URL: "http://newdb:8102"
+      CLIENT_URL: "http://client:8200"
+    ports:
+      - "8080:8080"
+    networks: [gsbnet]
+    depends_on:
+      mq:
+        condition: service_healthy
+      olddb:
+        condition: service_healthy
+      newdb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 5s
+    restart: on-failure
+
+  gw2:
+    image: gsb-storage-platform:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: gsb-gw2
+    command: ["python", "-m", "services.gateway.server"]
+    environment:
+      GW_ID: "gw2"
+      GW_HOST: "0.0.0.0"
+      GW_PORT: "8080"
+      MQ_URL: "http://mq:9000"
+      OLDDB_URL: "http://olddb:8101"
+      NEWDB_URL: "http://newdb:8102"
+      CLIENT_URL: "http://client:8200"
+    ports:
+      - "8081:8080"
+    networks: [gsbnet]
+    depends_on:
+      mq:
+        condition: service_healthy
+      olddb:
+        condition: service_healthy
+      newdb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 5s
+    restart: on-failure
+
+  client:
+    image: gsb-storage-platform:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: gsb-client
+    command: ["python", "-m", "services.client.main"]
+    environment:
+      CLIENT_HOST: "0.0.0.0"
+      CLIENT_PORT: "8200"
+      AUTO_RUN: "1"
+      REPORT_PATH: "/data/client/report.json"
+      GW_URLS: "http://gw1:8080,http://gw2:8080"
+      MQ_URL: "http://mq:9000"
+      OLDDB_URL: "http://olddb:8101"
+      NEWDB_URL: "http://newdb:8102"
+      SCENARIO_OPS: "240"
+      SCENARIO_WORKERS: "8"
+      SCENARIO_SEED: "20261210"
+    volumes:
+      - client-data:/data/client
+    ports:
+      - "8200:8200"
+    networks: [gsbnet]
+    depends_on:
+      gw1:
+        condition: service_healthy
+      gw2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8200/health',timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 5s
+    restart: on-failure
+
+networks:
+  gsbnet:
+    driver: bridge
+
+volumes:
+  mq-data:
+  old-data:
+  new-data:
+  client-data:

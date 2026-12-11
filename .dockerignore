@@ -1,0 +1,15 @@
+.git/
+.gitignore
+**__pycache__/
+*.pyc
+*.pyo
+*.tmp
+*.log
+scripts/
+tools/
+README.md
+Makefile
+verify.sh
+/tmp/
+/data/
+.DS_Store
