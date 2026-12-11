@@ -244,6 +244,105 @@ def _save_idem(req_id: str, pkey: str, resp: dict) -> None:
         pass
 
 
+def route_to_primary(path: str, payload: dict, req_id: str,
+                     pkey: str) -> tuple[int, dict]:
+    """POST a control-plane command to the current primary across a switch.
+
+    The MQ idempotency registry is checked first so both gateways and both DB
+    eras return the original response for a same-number same-parameter retry.
+    """
+    try:
+        _, idem = mq_post("/idem/check", {"req_id": req_id, "params_key": pkey},
+                          timeout=5)
+    except Exception as exc:  # noqa: BLE001
+        stats_inc("error_total")
+        return 502, {"ok": False, "code": "IDEM_STORE_UNAVAILABLE",
+                     "message": str(exc), "request_id": req_id}
+    state = idem.get("state")
+    if state == "done" and isinstance(idem.get("response"), dict):
+        resp = dict(idem["response"])
+        resp["idempotent_replay"] = True
+        stats_inc("idem_replays")
+        return 200, resp
+    if state == "conflict":
+        stats_inc("rejected_total")
+        return 409, {"ok": False, "code": "REQUEST_ID_CONFLICT",
+                     "message": f"请求号 {req_id} 已以不同参数受理",
+                     "request_id": req_id}
+
+    stats_inc("requests_total")
+    deadline = time.monotonic() + DISPATCH_DEADLINE
+    mode = get_mode()
+    last_error = None
+    while True:
+        base = db_url_for(mode.get("primary", "old"))
+        try:
+            status, db = http_json("POST", f"{base}{path}", payload, timeout=15)
+        except Exception as exc:  # noqa: BLE001
+            last_error = f"{type(exc).__name__}: {exc}"
+            stats_inc("error_total")
+            if time.monotonic() >= deadline:
+                return 502, {"ok": False, "code": "DB_UNAVAILABLE",
+                             "message": last_error, "request_id": req_id}
+            time.sleep(0.1)
+            mode = get_mode()
+            continue
+        if status == 409 and isinstance(db, dict) and db.get("code") == "FENCED_PRIMARY":
+            mode = wait_mode_flip(mode, deadline)
+            continue
+        resp = dict(db) if isinstance(db, dict) else {
+            "ok": False, "code": "BAD_RESPONSE", "message": str(db)}
+        resp.setdefault("request_id", req_id)
+        resp["routed_primary"] = mode.get("primary")
+        resp["epoch"] = mode.get("epoch")
+        resp["idempotent_replay"] = False
+        if resp.get("ok"):
+            stats_inc("ok_total")
+        else:
+            stats_inc("rejected_total")
+        if status < 500:
+            _save_idem(req_id, pkey, resp)
+        return status, resp
+
+
+def dispatch_snapshot(body: dict) -> tuple[int, dict]:
+    raw_req_id = str(body.get("request_id") or body.get("req_id") or "").strip()
+    req_id = raw_req_id or f"web-{GW_ID}-snap-{uuid.uuid4().hex[:10]}"
+    snapshot_id = str(body.get("snapshot_id") or body.get("id") or "").strip()
+    if not snapshot_id:
+        snapshot_id = f"snap-{int(time.time())}-{uuid.uuid4().hex[:6]}"
+    pkey = hashlib.sha256(
+        json.dumps({"op": "snapshot", "snapshot_id": snapshot_id},
+                   sort_keys=True).encode()
+    ).hexdigest()
+    return route_to_primary("/db/snapshot",
+                            {"snapshot_id": snapshot_id, "req_id": req_id},
+                            req_id, pkey)
+
+
+def dispatch_release(body: dict) -> tuple[int, dict]:
+    snapshot_id = str(body.get("snapshot_id") or body.get("id") or "").strip()
+    if not snapshot_id:
+        return 400, {"ok": False, "code": "BAD_REQUEST",
+                     "message": "snapshot_id is required"}
+    raw_req_id = str(body.get("request_id") or body.get("req_id") or "").strip()
+    req_id = raw_req_id or f"web-{GW_ID}-rel-{uuid.uuid4().hex[:10]}"
+    pkey = hashlib.sha256(
+        json.dumps({"op": "release_snapshot", "snapshot_id": snapshot_id},
+                   sort_keys=True).encode()
+    ).hexdigest()
+    return route_to_primary("/db/snapshot/release",
+                            {"snapshot_id": snapshot_id, "req_id": req_id},
+                            req_id, pkey)
+
+
+def dispatch_compact(body: dict) -> tuple[int, dict]:
+    raw_req_id = str(body.get("request_id") or body.get("req_id") or "").strip()
+    req_id = raw_req_id or f"web-{GW_ID}-cmp-{uuid.uuid4().hex[:10]}"
+    pkey = hashlib.sha256(b'{"op":"compact"}').hexdigest()
+    return route_to_primary("/db/compact", {"req_id": req_id}, req_id, pkey)
+
+
 # ---------------------------------------------------------------------------
 # Dashboard aggregation
 # ---------------------------------------------------------------------------
@@ -302,6 +401,10 @@ def build_dashboard() -> dict:
         "primary": _public_db_view(primary_state),
         "olddb": _public_db_view(old_state, full=False),
         "newdb": _public_db_view(new_state, full=False),
+        "snapshots": (primary_state or {}).get("snapshots", {})
+        if isinstance(primary_state, dict) else {},
+        "isolated_extents": (primary_state or {}).get("isolated_extents", [])
+        if isinstance(primary_state, dict) else [],
         "reconcile": {
             "primary": recon_primary,
             "old": recon_old,
@@ -328,6 +431,10 @@ def _public_db_view(state, full: bool = True) -> dict | None:
         "capacity": state.get("capacity"),
         "used_blocks": state.get("used_blocks"),
         "free_blocks": state.get("free_blocks"),
+        "allocatable_free_blocks": state.get("allocatable_free_blocks"),
+        "isolated_blocks": state.get("isolated_blocks"),
+        "isolated_extents": state.get("isolated_extents"),
+        "snapshot_count": state.get("snapshot_count"),
         "free_extents": state.get("free_extents"),
         "overlap_count": state.get("overlap_count"),
     }
@@ -362,6 +469,35 @@ class GatewayHandler(JsonHandler):
                 })
             elif path == "/api/dashboard":
                 self.send_json(build_dashboard())
+            elif path == "/api/snapshots":
+                mode = get_mode()
+                base = db_url_for(mode.get("primary", "old"))
+                try:
+                    status, obj = http_json("GET", f"{base}/snapshots", timeout=8)
+                    self.send_json(obj, status)
+                except Exception as exc:  # noqa: BLE001
+                    self.send_json({"ok": False, "code": "DB_UNAVAILABLE",
+                                    "message": str(exc)}, 502)
+            elif path.startswith("/api/wal/"):
+                role = path[len("/api/wal/"):] or "primary"
+                if role == "primary":
+                    role = get_mode().get("primary", "old")
+                base = db_url_for(role)
+                try:
+                    status, obj = http_json("GET", f"{base}/wal/status", timeout=8)
+                    self.send_json(obj, status)
+                except Exception as exc:  # noqa: BLE001
+                    self.send_json({"ok": False, "code": "DB_UNAVAILABLE",
+                                    "message": str(exc)}, 502)
+            elif path == "/api/recovery/lab":
+                mode = get_mode()
+                base = db_url_for(mode.get("primary", "old"))
+                try:
+                    status, obj = http_json("GET", f"{base}/recovery/lab", timeout=30)
+                    self.send_json(obj, status)
+                except Exception as exc:  # noqa: BLE001
+                    self.send_json({"ok": False, "code": "DB_UNAVAILABLE",
+                                    "message": str(exc)}, 502)
             elif path == "/api/reconcile":
                 dash = build_dashboard()
                 self.send_json({"ok": True, "reconcile": dash["reconcile"]})
@@ -399,8 +535,14 @@ class GatewayHandler(JsonHandler):
                         "GET  /api/dashboard",
                         "GET  /api/reconcile",
                         "GET  /api/state?role=primary|old|new",
+                        "GET  /api/snapshots",
                         "POST /api/ops  {request_id?, kind:alloc|free, "
                         "volume_id, logical_start, length}",
+                        "POST /api/snapshot  {snapshot_id?}",
+                        "POST /api/snapshot/release  {snapshot_id}",
+                        "POST /api/compact  {request_id?}",
+                        "GET  /api/wal/primary|old|new",
+                        "GET  /api/recovery/lab",
                         "POST /api/admin/cutover",
                         "POST /api/admin/rollback",
                         "POST /api/stress/start",
@@ -421,6 +563,25 @@ class GatewayHandler(JsonHandler):
             if path == "/api/ops":
                 body = self.read_json()
                 status, resp = dispatch_operation(body if isinstance(body, dict) else {})
+                self.send_json(resp, status)
+            elif path == "/api/snapshot":
+                body = self.read_json()
+                status, resp = dispatch_snapshot(
+                    body if isinstance(body, dict) else {})
+                self.send_json(resp, status)
+            elif path == "/api/snapshot/release":
+                body = self.read_json()
+                status, resp = dispatch_release(
+                    body if isinstance(body, dict) else {})
+                self.send_json(resp, status)
+            elif path == "/api/compact":
+                body = {}
+                try:
+                    body = self.read_json()
+                except Exception:  # noqa: BLE001
+                    body = {}
+                status, resp = dispatch_compact(
+                    body if isinstance(body, dict) else {})
                 self.send_json(resp, status)
             elif path == "/api/admin/cutover":
                 try:

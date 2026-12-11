@@ -53,6 +53,8 @@
   .map-wrap { overflow:auto; padding-bottom:6px; }
   .block-map { display:grid; grid-template-columns:repeat(32,1fr); gap:2px; min-width:520px; }
   .blk { aspect-ratio:1; border-radius:2px; background:var(--free-color); border:1px solid rgba(255,255,255,.05); cursor:default; }
+  .blk.iso { background:repeating-linear-gradient(45deg,#7c3aed 0 3px,#2e1065 3px 6px) !important;
+             border-color:#a78bfa; }
   .blk:hover { outline:2px solid #fff; outline-offset:-1px; z-index:2; position:relative; }
   .legend { display:flex; flex-wrap:wrap; gap:12px; margin-top:10px; color:var(--muted); font-size:12px; }
   .ext-list { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
@@ -189,6 +191,27 @@
       </div>
 
       <div class="card">
+        <h2>🧊 快照与碎片整理 <span class="tag">快照隔离块 · 按号合拢碎片 · WAL 恢复</span></h2>
+        <div class="btn-row">
+          <button class="ok" onclick="createSnapshot()">建立只读快照</button>
+          <button class="warn" onclick="releaseSnapshot()">释放所选快照</button>
+          <button class="primary" onclick="compactPool()">合拢碎片（compact）</button>
+          <button onclick="runRecoveryLab()">WAL 恢复演练</button>
+        </div>
+        <div class="row" style="margin-top:10px">
+          <label class="fld" style="flex:2">快照号（留空自动生成）
+            <input id="f-snap" type="text" placeholder="例如 snap-20261210-1"></label>
+          <label class="fld" style="flex:1">恢复触发
+            <select id="f-recover-role"><option value="primary">主库</option>
+              <option value="old">旧库</option><option value="new">新库</option></select></label>
+        </div>
+        <div id="snap-list" class="ext-list"></div>
+        <div id="snap-result" class="checkline muted" style="margin-top:10px">
+          快照释放前，其涉及物理块即使已被回收也继续隔离，不供新分配或搬移；全部快照释放后才归还空闲池。
+        </div>
+      </div>
+
+      <div class="card">
         <h2>🔀 切流控制 <span class="tag">栅栏→追平→翻转，并发在途请求自动改道</span></h2>
         <div class="btn-row">
           <button class="ok" id="btn-cut" onclick="admin('cutover')">切到新库 NEW</button>
@@ -218,6 +241,12 @@
   {"request_id":"r-2","kind":"free","volume_id":1,"logical_start":0,"length":8}
 GET  /api/dashboard        本页全部数据
 GET  /api/state?role=primary|old|new
+GET  /api/snapshots        各卷区段与隔离块快照
+POST /api/snapshot         {"snapshot_id"?} 建立只读快照（固定当前变更号）
+POST /api/snapshot/release {"snapshot_id"} 释放快照并归还隔离块
+POST /api/compact          按号合拢碎片（无物理变动则不发号不推队列）
+GET  /api/wal/primary      写前日志与最近恢复报告
+GET  /api/recovery/lab     未结搬移/乱序记录/尾部半写 恢复演练
 POST /api/admin/cutover    旧库 → 新库（栅栏+追平+翻转）
 POST /api/admin/rollback   新库 → 旧库
 POST /api/stress/start     触发 client 混发场景
@@ -297,6 +326,74 @@ async function submitOp(ev) {
     btn.disabled = false; btn.textContent = '提交受理';
   }
   return false;
+}
+
+async function createSnapshot() {
+  const box = document.getElementById('snap-result');
+  const sid = document.getElementById('f-snap').value.trim();
+  const payload = {};
+  if (sid) payload.snapshot_id = sid;
+  box.className = 'checkline muted';
+  box.innerHTML = '<span><span class="spin"></span> 正在建立快照…</span>';
+  try {
+    const {status, body} = await api('/api/snapshot', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    box.className = 'checkline ' + (body.ok?'pass':'fail');
+    box.textContent = body.ok
+      ? `✅ 快照 ${body.snapshot_id} 已建立（变更号 ${body.change_seq}，隔离块 ${body.snapshot?.isolated_blocks??0}）`
+      : `❌ 建立失败：${body.code||status} ${body.message||''}`;
+    document.getElementById('f-snap').value = '';
+    toast(body.ok?`快照 ${body.snapshot_id} 已建立，变更号 ${body.change_seq}`:`快照建立失败：${body.code}`, body.ok?'ok':'bad');
+    refresh();
+  } catch(e) { box.className='checkline fail'; box.textContent='❌ 请求异常：'+e; }
+}
+async function releaseSnapshot() {
+  const box = document.getElementById('snap-result');
+  let sid = document.getElementById('f-snap').value.trim();
+  if (!sid) {
+    const first = (lastDash?.snapshots && Object.keys(lastDash.snapshots)[0]) || '';
+    if (!first) { toast('当前没有可释放的快照', 'bad'); return; }
+    sid = first;
+  }
+  if (!confirm(`确认释放快照 ${sid}？其隔离物理块将归还空闲池。`)) return;
+  try {
+    const {status, body} = await api('/api/snapshot/release', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({snapshot_id:sid})});
+    box.className = 'checkline ' + (body.ok?'pass':'fail');
+    box.textContent = body.ok
+      ? `✅ 快照 ${sid} 已释放（变更号 ${body.change_seq}，隔离块归零=${JSON.stringify(body.isolated_extents)}）`
+      : `❌ 释放失败：${body.code||status} ${body.message||''}`;
+    toast(body.ok?`快照 ${sid} 已释放`:`释放失败：${body.code}`, body.ok?'ok':'bad');
+    refresh();
+  } catch(e) { box.className='checkline fail'; box.textContent='❌ 请求异常：'+e; }
+}
+async function compactPool() {
+  const box = document.getElementById('snap-result');
+  box.className = 'checkline muted';
+  box.innerHTML = '<span><span class="spin"></span> 正在合拢碎片…</span>';
+  try {
+    const {status, body} = await api('/api/compact', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    box.className = 'checkline ' + (body.ok?'pass':'fail');
+    box.textContent = body.ok
+      ? (body.changed
+          ? `✅ 合拢完成：搬移 ${body.move_count} 段，合并 ${body.merge_count} 次，变更号 ${body.change_seq}；空闲区段 ${body.free_extents?.length??'-'} 个`
+          : `✅ 无物理变动：不发号、不推队列（空闲区段 ${body.free_extents?.length??'-'} 个）`)
+      : `❌ 合拢失败：${body.code||status} ${body.message||''}`;
+    toast(body.ok?`碎片合拢${body.changed?'完成，变更号 '+body.change_seq:'：无物理变动'}`:`合拢失败：${body.code}`, body.ok?'ok':'bad');
+    refresh();
+  } catch(e) { box.className='checkline fail'; box.textContent='❌ 请求异常：'+e; }
+}
+async function runRecoveryLab() {
+  const box = document.getElementById('snap-result');
+  box.className = 'checkline muted';
+  box.innerHTML = '<span><span class="spin"></span> 正在运行 WAL 恢复演练（未结搬移 / 乱序记录 / 尾部半写）…</span>';
+  try {
+    const {status, body} = await api('/api/recovery/lab');
+    const f = body.first_recovery||{};
+    box.className = 'checkline ' + (body.ok?'pass':'fail');
+    box.textContent = body.ok
+      ? `✅ 恢复演练通过：截断 ${f.truncated_bytes}B，丢弃未结搬移 ${f.discarded_moves} 段，保留末号 ${f.retained_seq}，重复恢复一致=${body.consistent_repeated_recovery}`
+      : `❌ 恢复演练失败：${body.code||status} ${JSON.stringify(body).slice(0,300)}`;
+    toast(body.ok?'WAL 恢复演练通过':'WAL 恢复演练失败', body.ok?'ok':'bad');
+  } catch(e) { box.className='checkline fail'; box.textContent='❌ 请求异常：'+e; }
 }
 
 async function admin(action) {
@@ -424,22 +521,41 @@ function renderDash(d) {
 
   const p = d.primary||{};
   document.getElementById('pool-tag').textContent =
-    `容量 ${p.capacity??'-'} · 已用 ${p.used_blocks??'-'} · 空闲 ${p.free_blocks??'-'} · 重叠 ${p.overlap_count??0}`;
+    `容量 ${p.capacity??'-'} · 已用 ${p.used_blocks??'-'} · 空闲 ${p.free_blocks??'-'} · 可分配 ${p.allocatable_free_blocks??'-'} · 隔离 ${p.isolated_blocks??0} · 快照 ${p.snapshot_count??0} · 重叠 ${p.overlap_count??0}`;
   renderMap(d);
   renderExtents(p.free_extents||[]);
   renderSegments(d);
+  renderSnapshots(d);
   renderRecon(d);
+}
+function renderSnapshots(d) {
+  const box = document.getElementById('snap-list');
+  const snaps = d.snapshots || {};
+  const ids = Object.keys(snaps).sort((a,b)=>(snaps[a].created_seq||0)-(snaps[b].created_seq||0));
+  if (!ids.length) {
+    box.innerHTML = '<span class="muted">当前无存活快照</span>';
+    return;
+  }
+  box.innerHTML = ids.map(id=>{
+    const s = snaps[id];
+    const iso = (s.isolated_extents||[]).map(e=>`[${e.start},${e.start+e.len})`).join(' ');
+    return `<span class="ext" title="建立变更号 ${s.created_seq}">🧊 ${id} · seq ${s.created_seq} · ${s.segments} 段/${s.blocks} 块${s.isolated_blocks?` · 隔离 ${s.isolated_blocks} 块 ${iso}`:''}</span>`;
+  }).join('');
 }
 function setDot(id, ok) { const el=document.getElementById(id); el.className='dot '+(ok?'up':'down'); }
 
 function renderMap(d) {
   const cap = d.primary?.capacity || d.baseline?.capacity || 256;
   const owner = new Array(cap).fill(null);
+  const isolated = new Set();
   const vols = d.primary?.volumes || d.baseline?.volumes || {};
   for (const [vid, segs] of Object.entries(vols)) {
     for (const s of segs) {
       for (let b=s.ps; b<s.ps+s.len && b<cap; b++) owner[b]=Number(vid);
     }
+  }
+  for (const e of (d.isolated_extents || [])) {
+    for (let b=e.start; b<e.start+e.len && b<cap; b++) isolated.add(b);
   }
   const map = document.getElementById('block-map');
   if (map.children.length !== cap) {
@@ -448,13 +564,25 @@ function renderMap(d) {
   }
   for (let i=0;i<cap;i++){
     const c=map.children[i], v=owner[i];
-    c.style.background = v ? VOL_COLORS[v]||'#999' : 'var(--free-color)';
-    c.title = v ? `物理块 ${i} → 卷 ${v}` : `物理块 ${i} → 空闲`;
+    if (v) {
+      c.className='blk';
+      c.style.background = VOL_COLORS[v]||'#999';
+      c.title = `物理块 ${i} → 卷 ${v}`;
+    } else if (isolated.has(i)) {
+      c.className='blk iso';
+      c.style.background='';
+      c.title = `物理块 ${i} → 快照隔离（已回收但待快照释放才归还空闲池）`;
+    } else {
+      c.className='blk';
+      c.style.background = 'var(--free-color)';
+      c.title = `物理块 ${i} → 空闲`;
+    }
   }
   const legend = document.getElementById('legend');
   legend.innerHTML = Object.entries(VOL_COLORS).map(([v,col])=>
     `<span><span class="swatch" style="background:${col}"></span> 卷 ${v}</span>`).join('')
     + `<span><span class="swatch" style="background:var(--free-color);border:1px solid var(--line)"></span> 空闲块</span>`
+    + `<span><span class="swatch" style="background:repeating-linear-gradient(45deg,#7c3aed 0 3px,#2e1065 3px 6px);border:1px solid #a78bfa"></span> 快照隔离块</span>`
     + `<span class="muted">（每格 1 物理块 = 4KiB，悬停查看归属）</span>`;
 }
 function renderExtents(exts) {
@@ -488,7 +616,7 @@ function renderRecon(d) {
     if (!r) { items.push(`<div class="checkline"><span>${role} 库重放核对</span><span class="muted">不可用</span></div>`); continue; }
     const label = role==='primary' ? `主库(${d.primary_role})` : (role==='old'?'旧库':'新库');
     const good = r.match && r.ok;
-    items.push(`<div class="checkline"><span>${good?'✅':'❌'} ${label}：合并区段一致=${r.segments_equal}，已用块 ${r.used_blocks_actual}/${r.used_blocks_expected}，重叠=${r.overlap_count}，命令重放分歧=${(r.command_replay_mismatches||[]).length}</span>
+    items.push(`<div class="checkline"><span>${good?'✅':'❌'} ${label}：合并区段一致=${r.segments_equal}，已用块 ${r.used_blocks_actual}/${r.used_blocks_expected}，重叠=${r.overlap_count}，快照一致=${r.snapshots_equal}，命令重放分歧=${(r.command_replay_mismatches||[]).length}</span>
       <span class="${good?'pass':'fail'}">差额 ${r.diff}</span></div>`);
   }
   const q = d.queue||{};

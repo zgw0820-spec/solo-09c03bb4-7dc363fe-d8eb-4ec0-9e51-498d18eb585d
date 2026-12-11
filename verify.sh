@@ -10,10 +10,13 @@ cd "$(dirname "$0")"
 OPS="${1:-200}"
 WORKERS="${E2E_WORKERS:-8}"
 
-echo "==> [1/2] engine self-test"
+echo "==> [1/3] engine self-test"
 python3 scripts/selftest_engine.py
 
-echo "==> [2/2] six-process local E2E (ops=${OPS}, workers=${WORKERS})"
+echo "==> [2/3] WAL crash-restart recovery check (torn frame / uncommitted moves)"
+python3 -I scripts/recovery_check.py
+
+echo "==> [3/3] six-process local E2E (ops=${OPS}, workers=${WORKERS})"
 E2E_OPS="$OPS" E2E_WORKERS="$WORKERS" python3 scripts/local_e2e.py
 
 echo

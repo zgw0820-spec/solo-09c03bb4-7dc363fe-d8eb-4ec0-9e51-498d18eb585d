@@ -138,6 +138,42 @@ def main() -> int:
         check("manual overlap rejected", st == 200 and bad.get("ok") is False
               and bad.get("code") == "LOGICAL_OCCUPIED", bad.get("code"))
 
+        # --- Snapshot / compaction / WAL UI paths ---
+        # Note: each of these consumes a global change number when effective,
+        # so the expected seqs of the later writes are derived dynamically.
+        def next_seq_after_ops() -> int:
+            st, q = req("GET", mq + "/health")
+            return int(q.get("seq_next", 43))
+
+        sid = f"ui-snap-{int(time.time())}"
+        st, snap = req("POST", gw1 + "/api/snapshot", {"snapshot_id": sid})
+        check("create snapshot via gw1", st == 200 and snap.get("ok")
+              and snap.get("snapshot_id") == sid and snap.get("change_seq"),
+              {k: snap.get(k) for k in ("ok", "snapshot_id", "change_seq")})
+        st, snaps = req("GET", gw2 + "/api/snapshots")
+        check("snapshot visible on gw2", st == 200 and snap.get("ok")
+              and sid in (snaps.get("snapshots") or {}), list((snaps.get("snapshots") or {}).keys()))
+        st, comp = req("POST", gw2 + "/api/compact", {})
+        check("compact via gw2 returns moves/free extents", st == 200 and comp.get("ok")
+              and "free_extents" in comp and "changed" in comp,
+              {k: comp.get(k) for k in ("changed", "change_seq", "move_count")})
+        st, rel = req("POST", gw1 + "/api/snapshot/release", {"snapshot_id": sid})
+        check("release snapshot via gw1", st == 200 and rel.get("ok")
+              and rel.get("remaining_snapshots") == [],
+              {k: rel.get(k) for k in ("change_seq", "remaining_snapshots")})
+        st, unk = req("POST", gw2 + "/api/snapshot/release", {"snapshot_id": "ui-missing"})
+        check("unknown snapshot release errors", st == 404 and unk.get("code") == "SNAPSHOT_UNKNOWN",
+              {k: unk.get(k) for k in ("code", "message")})
+        st, lab = req("GET", gw1 + "/api/recovery/lab", timeout=30)
+        check("recovery lab via gateway", st == 200 and lab.get("ok")
+              and lab.get("consistent_repeated_recovery") is True,
+              {"truncated": (lab.get("first_recovery") or {}).get("truncated_bytes"),
+               "discarded_moves": (lab.get("first_recovery") or {}).get("discarded_moves")})
+        st, wal = req("GET", gw2 + "/api/wal/primary")
+        check("wal status via gateway", st == 200 and wal.get("ok")
+              and wal.get("last_recovery") is not None, wal.get("last_recovery"))
+        expected_after_cut = next_seq_after_ops()
+
         # Cutover through the gateway admin proxy.
         st, co = req("POST", gw1 + "/api/admin/cutover", {})
         check("gateway-proxied cutover", st == 200 and co.get("ok")
@@ -156,8 +192,9 @@ def main() -> int:
                        "logical_start": 6000, "length": 1})
         check("write after cutover routed new",
               op3.get("ok") and op3.get("routed_primary") == "new"
-              and op3.get("change_seq") == 44,
+              and op3.get("change_seq") == expected_after_cut,
               {k: op3.get(k) for k in ("change_seq", "routed_primary")})
+        expected_after_rollback = expected_after_cut + 1
 
         # Rollback via gw2.
         st, rb = req("POST", gw2 + "/api/admin/rollback", {})
@@ -167,7 +204,8 @@ def main() -> int:
                       {"request_id": rid + "-rb", "kind": "free", "volume_id": 2,
                        "logical_start": 6000, "length": 1})
         check("write after rollback served by old",
-              op4.get("ok") and op4.get("routed_primary") == "old" and op4.get("change_seq") == 45,
+              op4.get("ok") and op4.get("routed_primary") == "old"
+              and op4.get("change_seq") == expected_after_rollback,
               {k: op4.get(k) for k in ("change_seq", "routed_primary", "code")})
 
         # Stress proxy wiring (client idle, no report yet because AUTO_RUN=0).

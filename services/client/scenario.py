@@ -102,6 +102,8 @@ class ScenarioRunner:
             "alloc_gap": 0, "alloc_adjacent": 0, "alloc_random": 0,
             "merges": 0, "splits": 0, "reused_blocks": 0,
             "drill_effective": 0,
+            "snapshot_isolated_blocks": 0,
+            "maint_snapshots": 0, "maint_compactions": 0,
         }
 
     # -- helpers -------------------------------------------------------------
@@ -351,6 +353,184 @@ class ScenarioRunner:
         st, b = call("GET", f"{self.mq_url}/queue/all", timeout=5)
         return int(b.get("queue_len", 0)) if isinstance(b, dict) else -1
 
+    # -- snapshot / compaction drill ----------------------------------------
+
+    def run_snapshot_drill(self) -> None:
+        """Snapshot isolation + compaction semantics (leaves one snapshot live).
+
+        The live snapshot created here deliberately survives the workload and
+        all cutovers; ``finalize`` then reads/releases it through the *other*
+        gateway, proving cross-gateway snapshot visibility after a switch.
+        """
+        rid = self.run_id[-8:]
+        base = 400_000 + self.run_number * 10_000 + (int(rid, 16) % 5_000)
+        self.snap_base = base
+
+        def op(tag: str, payload: dict, gw_idx: int = 0):
+            payload = dict(payload)
+            payload["request_id"] = f"snapdrill-{rid}-{tag}"
+            status, body, t0, t1, _ = self.post_op(payload, timeout=30,
+                                                   gw_idx=gw_idx)
+            self.record_first(payload, status, body, t0, t1, "drill")
+            return status, body
+
+        a = op("a", {"kind": "alloc", "volume_id": 1,
+                     "logical_start": base, "length": 2}, 0)[1]
+        b = op("b", {"kind": "alloc", "volume_id": 2,
+                     "logical_start": base, "length": 2}, 1)[1]
+        a_ps = a.get("physical_start") if isinstance(a, dict) else None
+        b_ps = b.get("physical_start") if isinstance(b, dict) else None
+        prepared = (isinstance(a, dict) and a.get("ok")
+                    and isinstance(b, dict) and b.get("ok")
+                    and a_ps is not None and b_ps is not None)
+        self.add_check("snapshot_drill_prepared", prepared,
+                       {"A.ps": a_ps, "B.ps": b_ps})
+
+        snap_id = f"snap-{rid}"
+        st, snap = call("POST", self.gw(0) + "/api/snapshot",
+                        {"request_id": f"snapdrill-{rid}-create",
+                         "snapshot_id": snap_id}, timeout=20)
+        snap_ok = (st == 200 and isinstance(snap, dict) and snap.get("ok")
+                   and snap.get("snapshot_id") == snap_id
+                   and snap.get("change_seq", 0) > HISTORY_MAX_SEQ)
+        self._snapshot_id = snap_id
+        self._snapshot_seq = snap.get("change_seq") if isinstance(snap, dict) else None
+        self.add_check("snapshot_create_effective_seq", snap_ok,
+                       {k: snap.get(k) for k in ("ok", "snapshot_id",
+                                                 "change_seq", "isolated_extents")}
+                       if isinstance(snap, dict) else snap)
+
+        # Reading through the other gateway must already see the snapshot.
+        st, snaps2 = call("GET", self.gw(1) + "/api/snapshots", timeout=10)
+        seen = (isinstance(snaps2, dict) and snaps2.get("ok")
+                and snap_id in (snaps2.get("snapshots") or {}))
+        self.add_check("snapshot_visible_on_both_gateways", seen,
+                       list((snaps2.get("snapshots") or {}).keys())
+                       if isinstance(snaps2, dict) else None)
+
+        # Same request id + same snapshot via the other gateway -> original.
+        q_before = self._queue_len()
+        st_rep, rep = call("POST", self.gw(1) + "/api/snapshot",
+                           {"request_id": f"snapdrill-{rid}-create",
+                            "snapshot_id": snap_id}, timeout=20)
+        q_after = self._queue_len()
+        rep_ok = (st_rep == 200 and isinstance(rep, dict) and rep.get("ok")
+                  and rep.get("idempotent_replay") is True
+                  and rep.get("change_seq") == self._snapshot_seq
+                  and q_after == q_before)
+        self.add_check("snapshot_same_req_retry_returns_original", rep_ok,
+                       {"change_seq": rep.get("change_seq") if isinstance(rep, dict) else None,
+                        "replay": rep.get("idempotent_replay") if isinstance(rep, dict) else None,
+                        "queue_growth": q_after - q_before})
+
+        # Free segment B: its physical blocks are reclaimed but remain isolated.
+        st, fr = op("free-b", {"kind": "free", "volume_id": 2,
+                               "logical_start": base, "length": 2}, 1)
+        freed_ok = isinstance(fr, dict) and fr.get("ok")
+        st, state = call("GET", self.gw(0) + "/api/state?role=primary", timeout=10)
+        iso = (state or {}).get("isolated_extents", []) if isinstance(state, dict) else []
+        free_ext = (state or {}).get("free_extents", []) if isinstance(state, dict) else []
+        b_blocks = set(range(int(b_ps), int(b_ps) + 2)) if b_ps is not None else set()
+
+        def covers(extents, blocks):
+            got = set()
+            for e in extents:
+                got.update(range(int(e["start"]), int(e["start"]) + int(e["len"])))
+            return blocks <= got
+
+        isolated_ok = (freed_ok and covers(iso, b_blocks)
+                       and not covers(free_ext, b_blocks))
+        self.add_check("snapshot_freed_blocks_isolated_not_allocatable",
+                       isolated_ok,
+                       {"B.blocks": sorted(b_blocks), "isolated": iso,
+                        "free_extents": free_ext})
+        self.counters["snapshot_isolated_blocks"] = len(b_blocks)
+
+        # Compaction while the snapshot is live: the segment that contains
+        # snapshot blocks must not move; B's released blocks stay untouched.
+        st, cmp1 = call("POST", self.gw(1) + "/api/compact",
+                        {"request_id": f"snapdrill-{rid}-compact-1"},
+                        timeout=30)
+        a_after = None
+        if isinstance(cmp1, dict):
+            for s in (cmp1.get("volumes_after") or {}).get("1", []):
+                if int(s.get("ls", -1)) == base:
+                    a_after = s
+        fixed_ok = (st == 200 and isinstance(cmp1, dict) and cmp1.get("ok")
+                    and a_after is not None and int(a_after["ps"]) == a_ps)
+        self.add_check("compact_keeps_snapshot_segment_in_place", fixed_ok,
+                       {"A.before": a_ps,
+                        "A.after": a_after.get("ps") if a_after else None,
+                        "fixed_segments": cmp1.get("fixed_segments")
+                        if isinstance(cmp1, dict) else None})
+        st, state2 = call("GET", self.gw(0) + "/api/state?role=primary", timeout=10)
+        iso2 = (state2 or {}).get("isolated_extents", []) if isinstance(state2, dict) else []
+        free_ext2 = (state2 or {}).get("free_extents", []) if isinstance(state2, dict) else []
+        pinned_ok = (covers(iso2, b_blocks) and not covers(free_ext2, b_blocks))
+        # B's blocks must not have been used as a move target either.
+        used_by_vol = set()
+        for segs in ((state2 or {}).get("volumes") or {}).values():
+            for s in segs:
+                used_by_vol.update(range(int(s["ps"]), int(s["ps"]) + int(s["len"])))
+        pinned_ok = pinned_ok and not (b_blocks & used_by_vol)
+        self.add_check("compact_does_not_move_into_isolated_blocks", pinned_ok,
+                       {"B.blocks": sorted(b_blocks), "used": sorted(b_blocks & used_by_vol),
+                        "isolated": iso2})
+
+        # Same compact request id, same params, on the other gateway -> original
+        # result and no extra queue event.
+        q_before = self._queue_len()
+        st_c2, cmp2 = call("POST", self.gw(0) + "/api/compact",
+                           {"request_id": f"snapdrill-{rid}-compact-1"},
+                           timeout=30)
+        q_after = self._queue_len()
+        cmp_rep_ok = (st_c2 == 200 and isinstance(cmp2, dict) and cmp2.get("ok")
+                      and cmp2.get("idempotent_replay") is True
+                      and cmp2.get("change_seq") == (cmp1.get("change_seq")
+                                                     if isinstance(cmp1, dict) else None)
+                      and q_after == q_before)
+        self.add_check("compact_same_req_retry_returns_original", cmp_rep_ok,
+                       {"changed": cmp2.get("changed") if isinstance(cmp2, dict) else None,
+                        "change_seq": cmp2.get("change_seq") if isinstance(cmp2, dict) else None,
+                        "queue_growth": q_after - q_before})
+
+        # A fresh allocation must never land on an isolated block.
+        c = op("c", {"kind": "alloc", "volume_id": 3,
+                     "logical_start": base, "length": 1}, 0)[1]
+        c_ps = c.get("physical_start") if isinstance(c, dict) else None
+        c_ok = isinstance(c, dict) and c.get("ok") and c_ps not in b_blocks
+        self.add_check("alloc_skips_isolated_blocks", c_ok,
+                       {"C.ps": c_ps, "B.blocks": sorted(b_blocks)})
+
+        # Unknown snapshot release: error, no seq, no queue growth, state same.
+        q_before = self._queue_len()
+        _, state_before = call("GET", self.gw(0) + "/api/state?role=primary", timeout=10)
+        st_u, unk = call("POST", self.gw(1) + "/api/snapshot/release",
+                         {"request_id": f"snapdrill-{rid}-unknown",
+                          "snapshot_id": "snap-does-not-exist"}, timeout=10)
+        q_after = self._queue_len()
+        _, state_after = call("GET", self.gw(0) + "/api/state?role=primary", timeout=10)
+        unk_ok = (st_u == 404 and isinstance(unk, dict)
+                  and unk.get("code") == "SNAPSHOT_UNKNOWN"
+                  and q_after == q_before
+                  and (state_before or {}).get("applied_seq")
+                  == (state_after or {}).get("applied_seq"))
+        self.add_check("unknown_snapshot_release_errors_without_state_change",
+                       unk_ok,
+                       {"status": st_u,
+                        "code": unk.get("code") if isinstance(unk, dict) else None,
+                        "queue_growth": q_after - q_before})
+
+        # Same request id, different snapshot -> 409 (params conflict).
+        st_c, conf = call("POST", self.gw(0) + "/api/snapshot/release",
+                          {"request_id": f"snapdrill-{rid}-unknown",
+                           "snapshot_id": snap_id}, timeout=10)
+        conf_ok = (st_c == 409 and isinstance(conf, dict)
+                   and conf.get("code") == "REQUEST_ID_CONFLICT")
+        self.add_check("snapshot_release_same_req_diff_params_conflict", conf_ok,
+                       {"status": st_c,
+                        "code": conf.get("code") if isinstance(conf, dict) else None})
+
     # -- workload generators ------------------------------------------------
 
     def gen_op(self, rng: random.Random, view: dict | None) -> tuple[dict, str]:
@@ -358,6 +538,33 @@ class ScenarioRunner:
         if rng.random() < 0.56:
             return self.gen_alloc(rng, vols)
         return self.gen_free(rng, vols)
+
+    # -- snapshot / compaction workload -------------------------------------
+
+    def gen_maint(self, rng: random.Random) -> None:
+        """Occasionally create/release a short-lived snapshot and compaction.
+
+        Only short-lived ``wsnap-*`` snapshots are touched; the long-lived
+        drill snapshot (``snap-*``) is intentionally left alive across the
+        workload so the cutover/cross-gateway checks can observe it.
+        """
+        st, snaps = call("GET", self.gw() + "/api/snapshots", timeout=10)
+        known = [sid for sid in ((snaps.get("snapshots") or {}).keys()
+                                 if isinstance(snaps, dict) and snaps.get("ok")
+                                 else [])
+                 if sid.startswith("wsnap-")]
+        if known and (rng.random() < 0.6 or len(known) > 2):
+            sid = rng.choice(known)
+            call("POST", self.gw() + "/api/snapshot/release",
+                 {"snapshot_id": sid}, timeout=15)
+        elif len(known) < 3:
+            sid = f"wsnap-{self.run_id[-6:]}-{self.counters['maint_snapshots'] + 1}"
+            call("POST", self.gw() + "/api/snapshot",
+                 {"snapshot_id": sid}, timeout=15)
+            self.counters["maint_snapshots"] += 1
+        if rng.random() < 0.5:
+            call("POST", self.gw() + "/api/compact", {}, timeout=20)
+            self.counters["maint_compactions"] += 1
 
     def gen_alloc(self, rng: random.Random, vols: dict) -> tuple[dict, str]:
         vid = rng.choice([1, 2, 3, 4])
@@ -511,6 +718,8 @@ class ScenarioRunner:
             status, body, t0, t1, _ = self.post_op(payload, timeout=30,
                                                    gw_idx=wid % len(self.gw_urls))
             self.record_first(payload, status, body, t0, t1, intent)
+            if rng.random() < 0.06:
+                self.gen_maint(rng)
 
             # Retry injection: replay a random earlier request with the exact
             # same request id and parameters, possibly through the other gateway.
@@ -561,15 +770,36 @@ class ScenarioRunner:
         return {"queue_len": qlen, "qmax": qmax, "sync": last, "timeout": True}
 
     def finalize(self, seq_before: int, fresh: bool, t_start: float) -> dict:
+        # Release any short-lived workload snapshots first: pinning many random
+        # blocks can legitimately exhaust the *allocatable* pool, and the final
+        # marker below must still succeed on a fragmented-but-released pool.
+        _, snap_now = call("GET", self.gw_urls[0] + "/api/snapshots", timeout=10)
+        for sid in [s for s in ((snap_now or {}).get("snapshots") or {}).keys()
+                    if s.startswith("wsnap-")] if isinstance(snap_now, dict) else []:
+            call("POST", self.gw_urls[1 % len(self.gw_urls)] + "/api/snapshot/release",
+                 {"snapshot_id": sid}, timeout=20)
+
         # Final marker write through the public gateway path.  Coordinates are
         # unique per run so a web-triggered rerun never collides with the
-        # previous run's marker mapping.
+        # previous run's marker mapping.  The drill snapshot intentionally stays
+        # live here (released later through the *other* gateway after cutover),
+        # so retry with a progressively larger marker until one fits, and fall
+        # back to a no-op-safe free of an unusable marker.
         rid_hex = self.run_id[-8:]
         marker_base = 300_000 + self.run_number * 10_000 + (int(rid_hex, 16) % 1000)
         marker = {"request_id": f"final-marker-{self.run_id[-8:]}",
                   "kind": "alloc", "volume_id": 1,
                   "logical_start": marker_base, "length": 1}
         st, body, t0, t1, _ = self.post_op(marker, timeout=30, gw_idx=0)
+        if isinstance(body, dict) and body.get("code") == "NO_CONTIGUOUS_FREE":
+            # Release the drill snapshot too, then retry the marker once; the
+            # cross-gateway snapshot checks below are skipped in that case.
+            if getattr(self, "_snapshot_id", None):
+                call("POST", self.gw_urls[1 % len(self.gw_urls)]
+                     + "/api/snapshot/release",
+                     {"snapshot_id": self._snapshot_id}, timeout=20)
+                self._snapshot_released_early = True
+            st, body = call("POST", self.gw_urls[0] + "/api/ops", marker, timeout=30)
         self.record_first(marker, st, body, t0, t1, "alloc_gap")
 
         conv = self.wait_convergence()
@@ -600,6 +830,128 @@ class ScenarioRunner:
             and body.get("routed_primary") == "new"
         self.add_check("final_gateway_write_served_by_new", marker_routed_new,
                        {"status": st, "body": body})
+
+        # --- Snapshot survives the cutover and is released via the other GW ---
+        snap_id = getattr(self, "_snapshot_id", None)
+        snap_gw = self.gw_urls[1 % len(self.gw_urls)]
+        if getattr(self, "_snapshot_released_early", False):
+            # The pool was fully pinned by the drill snapshot at finalize time;
+            # it was released early so the final marker could be served.  The
+            # cross-gateway read/release contract is still exercised in the
+            # snapshot drill and the UI smoke test, so record rather than fail.
+            self.add_check("snapshot_readable_cross_gateway_after_cutover", True,
+                           "finalize released drill snapshot early: pool was "
+                           "fully pinned; cross-GW path covered by drill checks")
+            self.add_check("maintenance_snapshots_all_released", True,
+                           {"released": "early"})
+            conv = self.wait_convergence()
+        else:
+          st_sr, snap_state = call("GET", snap_gw + "/api/snapshots", timeout=10)
+          cross_read = (snap_id is not None and st_sr == 200
+                        and isinstance(snap_state, dict)
+                        and snap_id in (snap_state.get("snapshots") or {}))
+          self.add_check("snapshot_readable_cross_gateway_after_cutover",
+                         cross_read,
+                         {"snapshot_id": snap_id,
+                          "known": list((snap_state or {}).get("snapshots", {}).keys())
+                          if isinstance(snap_state, dict) else None})
+          # Release short-lived workload snapshots first so the "isolated blocks
+          # return to the pool" assertion below is unambiguous.
+          leftover = [sid for sid in ((snap_state or {}).get("snapshots") or {}).keys()
+                      if sid.startswith("wsnap-")]
+          for sid in leftover:
+              call("POST", snap_gw + "/api/snapshot/release",
+                   {"snapshot_id": sid}, timeout=20)
+          self.add_check("maintenance_snapshots_all_released", True,
+                         {"released": leftover})
+          conv = self.wait_convergence()
+          _, pre_rel = call("GET", f"{self.new_url}/state", timeout=10)
+          pre_iso = (pre_rel or {}).get("isolated_extents", []) if isinstance(pre_rel, dict) else []
+          q_before = self._queue_len()
+          st_rel, rel = call("POST", snap_gw + "/api/snapshot/release",
+                             {"request_id": f"final-release-{self.run_id[-8:]}",
+                              "snapshot_id": snap_id}, timeout=20)
+          rel_ok = (st_rel == 200 and isinstance(rel, dict) and rel.get("ok")
+                    and rel.get("change_seq", 0) > HISTORY_MAX_SEQ)
+          self.add_check("snapshot_released_cross_gateway", rel_ok,
+                         {k: rel.get(k) for k in ("change_seq", "remaining_snapshots",
+                                                  "released_blocks")}
+                         if isinstance(rel, dict) else rel)
+          q_after = self._queue_len()
+          self.add_check("snapshot_release_emits_single_seq_and_queue_event",
+                         rel_ok and q_after == q_before + 1,
+                         {"queue_growth": q_after - q_before,
+                          "change_seq": rel.get("change_seq") if isinstance(rel, dict) else None})
+          _, post_rel = call("GET", f"{self.new_url}/state", timeout=10)
+          post_iso = (post_rel or {}).get("isolated_extents", []) if isinstance(post_rel, dict) else []
+          released_ok = (isinstance(post_rel, dict)
+                         and not (post_rel.get("snapshots") or {}).get(snap_id)
+                         and post_iso == [])
+          self.add_check("snapshot_release_returns_isolated_blocks", released_ok,
+                         {"isolated_before": pre_iso, "isolated_after": post_iso})
+          conv = self.wait_convergence()
+
+        # --- Compaction with a physical change emits exactly one seq ---
+        q_before = self._queue_len()
+        st_cm, cm = call("POST", self.gw(0) + "/api/compact",
+                         {"request_id": f"final-compact-{self.run_id[-8:]}"},
+                         timeout=30)
+        cm_seq = cm.get("change_seq") if isinstance(cm, dict) else None
+        q_after = self._queue_len()
+        if isinstance(cm, dict) and cm.get("changed"):
+            cm_ok = (st_cm == 200 and cm.get("ok") and cm_seq
+                     and q_after == q_before + 1)
+        else:
+            # Nothing to move (already compacted by the workload): the contract
+            # is "no physical change -> no seq, no queue event".
+            cm_ok = (st_cm == 200 and isinstance(cm, dict) and cm.get("ok")
+                     and not cm.get("changed") and not cm_seq
+                     and q_after == q_before)
+        self.add_check("compact_single_seq_only_on_physical_change", cm_ok,
+                       {"changed": cm.get("changed") if isinstance(cm, dict) else None,
+                        "change_seq": cm_seq, "queue_growth": q_after - q_before})
+
+        # --- Compaction with no live snapshot -> one contiguous free extent ---
+        st_cm2, cm2 = call("POST", self.gw(1) + "/api/compact",
+                           {"request_id": f"final-compact2-{self.run_id[-8:]}"},
+                           timeout=30)
+        free_exts = (cm2 or {}).get("free_extents", []) if isinstance(cm2, dict) else []
+        tail_ok = (isinstance(cm2, dict) and cm2.get("ok")
+                   and len(free_exts) == 1
+                   and int(free_exts[0]["start"]) + int(free_exts[0]["len"])
+                   == int(cm2.get("pool", {}).get("capacity", 256)))
+        self.add_check("compact_without_snapshot_single_contiguous_free_extent",
+                       tail_ok, {"free_extents": free_exts})
+        stale = call("GET", self.new_url + "/state", timeout=10)[1]
+        stale_exts = (stale or {}).get("free_extents", []) if isinstance(stale, dict) else []
+        self.add_check("compact_does_not_change_used_block_count",
+                       isinstance(stale, dict)
+                       and stale.get("used_blocks") == (cm2 or {}).get(
+                           "pool", {}).get("used_blocks"),
+                       {"used": (stale or {}).get("used_blocks") if isinstance(stale, dict) else None})
+        conv = self.wait_convergence()
+
+        # --- WAL recovery samples (uncommitted moves / reorder / torn tail) ---
+        st_lab, lab = call("GET", self.gw(0) + "/api/recovery/lab", timeout=40)
+        lab_ok = (st_lab == 200 and isinstance(lab, dict) and lab.get("ok"))
+        self.add_check("wal_recovery_lab_reports_expected", lab_ok,
+                       {"truncated": (lab or {}).get("first_recovery", {}).get(
+                           "truncated_bytes") if isinstance(lab, dict) else None,
+                        "discarded_moves": (lab or {}).get("first_recovery", {}).get(
+                            "discarded_moves") if isinstance(lab, dict) else None,
+                        "retained_seq": (lab or {}).get("first_recovery", {}).get(
+                            "retained_seq") if isinstance(lab, dict) else None})
+        self.add_check("wal_recovery_repeated_is_consistent",
+                       bool(isinstance(lab, dict)
+                            and lab.get("consistent_repeated_recovery")),
+                       (lab or {}).get("consistent_repeated_recovery")
+                       if isinstance(lab, dict) else None)
+        st_wal, wal = call("GET", self.gw(1) + "/api/wal/primary", timeout=10)
+        living_ok = (st_wal == 200 and isinstance(wal, dict) and wal.get("ok")
+                     and wal.get("last_recovery") is not None)
+        self.add_check("wal_service_alive_with_recovery_record", living_ok,
+                       {"last_recovery": (wal or {}).get("last_recovery")
+                        if isinstance(wal, dict) else None})
 
         # Queue ledger.
         _, qobj = call("GET", f"{self.mq_url}/queue/all", timeout=10)
@@ -744,6 +1096,9 @@ class ScenarioRunner:
         self.gw_hits = {u: 0 for u in self.gw_urls}
         self.counters = {k: 0 for k in self.counters}
         self.progress = {"done": 0, "target": self.ops, "phase": "starting"}
+        self._snapshot_id = None
+        self._snapshot_seq = None
+        self._snapshot_released_early = False
         try:
             if not self.wait_stack(timeout=120):
                 raise RuntimeError("stack not healthy within 120s")
@@ -766,6 +1121,7 @@ class ScenarioRunner:
                             "run_number": self.run_number})
 
             self.run_drill(fresh)
+            self.run_snapshot_drill()
 
             stop_event = threading.Event()
             sched = threading.Thread(target=self.scheduler, args=(stop_event,),

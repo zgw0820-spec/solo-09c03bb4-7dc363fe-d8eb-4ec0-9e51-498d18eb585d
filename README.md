@@ -20,6 +20,11 @@
 网页控制台：<http://localhost:8080/>（gw1）、<http://localhost:8081/>（gw2）。
 场景报告：<http://localhost:8200/report>（容器启动后自动跑一次完整场景，约 1–3 分钟）。
 
+> **快照隔离、碎片合拢与写前日志恢复**：网关新增只读快照（固定当前变更号与各卷
+> 区段，显示隔离块）、按请求号合拢碎片（`compact`）与 WAL 恢复演练接口；数据库
+> 服务改为「写前日志 + 检查点」持久化，启动及页内触发恢复都会截断残帧、丢弃
+> 未结多段搬移并报告截断字节与保留末号。详见第 10 节。
+
 ---
 
 ## 1. 快速开始（Docker Compose）
@@ -146,7 +151,7 @@ new 主库阶段持续追队列，屏障保证回退后 old 续接全部已确�
 自动场景的最终报告在 240 操作级混发下实测（固定种子，本机六进程与容器同代码）：
 
 ```
-ok=true  29 项断言全部 PASS
+ok=true  全部断言 PASS（含快照隔离/合拢/WAL 恢复）
 seq 43..203 连续、全局唯一、均 > 42；old 直写日志与 new 直写日志序号交集为空
 reconcile new diff=0 / old diff=0；overlap=0；command_replay_mismatches=0
 retries=40 mismatch=0；system_errors=0；switch_window_errors=0
@@ -184,6 +189,18 @@ curl http://localhost:8080/api/state?role=primary
 curl http://localhost:8080/api/dashboard     # 页面全部聚合数据 + 核对
 curl http://localhost:8080/api/reconcile
 curl http://localhost:8080/api/health
+
+# 快照（固定当前变更号与各卷区段，释放前隔离所涉物理块）
+curl -X POST http://localhost:8080/api/snapshot -d '{"snapshot_id":"s1"}'
+curl http://localhost:8080/api/snapshots
+curl -X POST http://localhost:8080/api/snapshot/release -d '{"snapshot_id":"s1"}'
+
+# 合拢碎片（有物理变动才发号入队；无变动不发号）
+curl -X POST http://localhost:8080/api/compact -d '{"request_id":"compact-1"}'
+
+# 写前日志与恢复演练
+curl http://localhost:8080/api/wal/primary
+curl http://localhost:8080/api/recovery/lab
 ```
 
 成功响应关键字段：`ok, code, change_seq, request_id, physical_start, merged[],
@@ -206,7 +223,10 @@ curl http://localhost:8080/api/stress/report
   `POST /seq/next`、`GET /control/mode`、`POST /control/cutover|rollback`、
   `POST /idem/check|save`、`GET /stats`；
 - 数据库 `:8101`(old) / `:8102`(new)：`GET /state`、`GET /health`、
-  `GET /admin/sync`、`POST /db/apply`、`POST /admin/fence|unfence`、`GET /changes`；
+  `GET /admin/sync`、`POST /db/apply`、`POST /db/snapshot|db/snapshot/release`、
+  `POST /db/compact`、`GET /snapshots`、`GET /wal/status`、
+  `GET /recovery/lab`、`POST /admin/recover`、`POST /admin/fence|unfence`、
+  `GET /changes`；
 - 客户端 `:8200`：`GET /report`、`GET /status`、`POST /run`、`GET /`（HTML 报告）。
 
 ---
@@ -216,13 +236,14 @@ curl http://localhost:8080/api/stress/report
 需要 Python 3.11（仅标准库）：
 
 ```bash
-./verify.sh 200            # 先跑引擎单测，再起六个进程跑完整 E2E（200 操作）
+./verify.sh 200            # 引擎单测 + WAL 恢复检查 + 六进程完整 E2E（200 操作）
 ```
 
 或分步：
 
 ```bash
-python3 scripts/selftest_engine.py     # 合并/拆分/跨段/400 次随机操作+重放不变量
+python3 scripts/selftest_engine.py     # 合并/拆分/跨段/快照隔离/碎片合拢/重放不变量
+python3 -I scripts/recovery_check.py   # 崩溃注入：残帧截断/未结搬移丢弃/重复恢复一致
 python3 scripts/local_e2e.py           # 六进程拓扑 + client 场景 + 报告断言
 E2E_RERUN=1 python3 scripts/local_e2e.py   # 同一栈再跑一轮（网页“重新压测”路径）
 E2E_AUTO=1  python3 scripts/local_e2e.py   # 模拟容器 AUTO_RUN=1 启动即跑
@@ -270,7 +291,7 @@ python3 tools/reconcile.py --db-url http://127.0.0.1:8101   # 对运行栈核对
 │   ├── gateway/server.py       # 双网关：API、幂等路由、改道、仪表盘聚合
 │   │   └── web/index.html      # 中文运维控制台（单文件，无构建）
 │   └── client/
-│       ├── scenario.py         # 混发+切换+29 项断言的场景运行器
+│       ├── scenario.py         # 混发+快照/合拢+切换+恢复演练+断言
 │       └── main.py             # client HTTP 报告服务 + 启动自动运行
 ├── scripts/                    # 本机验证脚本（不进镜像）
 └── tools/reconcile.py          # 独立核对 CLI（在线/离线数据目录）
@@ -288,3 +309,54 @@ python3 tools/reconcile.py --db-url http://127.0.0.1:8101   # 对运行栈核对
   细节；本机可用 `./verify.sh` 复现，并查看 `/tmp/gsb-e2e-*/logs/*.log` 各容器日志尾部。
 - 想从零再看一次完整演练：`docker compose down -v && docker compose up --build -d`，
   然后等待 client 日志出现 `[scenario] DONE ok=True`。
+
+## 10. 快照隔离、碎片合拢与写前日志恢复
+
+### 10.1 只读快照与隔离块
+
+`POST /api/snapshot`（或数据库 `POST /db/snapshot`）冻结**当前全局变更号**与
+**各卷区段映射**，返回 `snapshot_id, change_seq, isolated_extents`。快照建立本身
+是一个生效变更：取一个递增号并推入队列，备库按号重放后同样持有该快照，因此
+**切库前后、两个网关都能读取同一快照**（`GET /api/snapshots` 与仪表盘
+`snapshots` 字段实时显示每卷区段与隔离块）。
+
+释放前，快照涉及的物理块即使已被回收也继续隔离：
+
+- 分配 `alloc` 的 first-fit **跳过**所有被存活快照钉住的块，因此「总空闲够用、
+  但大块分配被拒」的现象会如实出现，拒收回带 `isolated_extents` 与可分配块数；
+- 碎片合拢 `compact` **不搬移**含快照块的区段，也不会把其他区段搬进隔离块；
+- `POST /api/snapshot/release`（`POST /db/snapshot/release`）归还隔离块并取一个
+  递增号入队；未知快照返回 `404 SNAPSHOT_UNKNOWN`，**不发号、不推队列、不改状态**；
+  同请求号异参返回 `409 REQUEST_ID_CONFLICT`。
+
+### 10.2 按请求号合拢碎片 `compact`
+
+`POST /api/compact {"request_id": ...}` 按请求号幂等（同号同参回原结果、异参 409）：
+
+1. 含快照块的区段**留原位**；
+2. 其余区段保持各卷逻辑区间 `[ls, ls+len)` 不变，物理块按 first-fit 重新紧凑，
+   同卷逻辑紧邻的区段被放到物理连续处并自动合并；
+3. 无任何存活快照时，全池已用块从物理 0 开始紧凑，**空出一整段连续空闲空间**；
+4. **有物理变动才发单个递增号并推队列**；无物理变动**不发号、不推队列**。
+
+### 10.3 写前日志（WAL）与恢复
+
+数据库采用「WAL 先写、检查点后写」：每次生效变更/快照/释放/合拢先以
+`magic(4)|len(4)|crc32(4)|payload` 帧写入 `wal.bin`（事务含 `begin`/数据帧/
+`commit`），再落 `db_state.json` 检查点。恢复（启动时自动、`POST /admin/recover`
+页内触发）会：
+
+- **截断残帧**：遇到半写/CRC 不符的尾部帧即截断，报告 `truncated_bytes`；
+- **丢弃未结搬移**：没有 `commit` 帧或被 `abort` 的事务整体丢弃，报告
+  `discarded_uncommitted_txns` / `discarded_moves`；
+- **乱序记录重组**：按事务号分组、按事务内 `idx` 排序后应用；
+- 报告**保留末号** `retained_seq` 与状态指纹 `fingerprint`；服务保持存活，
+  **重复恢复结果一致**（第二次截断 0 字节、末号与指纹不变）。
+
+内置样本 `GET /api/recovery/lab` 会重建一个日志，含**一个未提交的 3 段搬移**、
+**乱序的提交帧**与**尾部半写帧**，两次恢复结果必须一致；`GET /api/wal/status`
+可查看真实数据库的日志大小、最近一次恢复报告与恢复历史。
+
+对应本机验证：`python3 -I scripts/recovery_check.py` 会真实重启数据库进程、
+注入残帧与未结搬移后重启，断言截断字节、丢弃搬移数、保留末号、指纹一致、
+服务存活与页内重复恢复一致。

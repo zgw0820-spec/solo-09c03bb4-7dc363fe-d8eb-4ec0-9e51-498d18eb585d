@@ -203,11 +203,107 @@ def test_randomized_invariants_and_replay() -> None:
           sorted(set(e["seq"] for e in events)))
 
 
+def test_snapshot_isolation() -> None:
+    eng = fresh_engine()
+    a = eng.execute({"kind": "alloc", "volume_id": 1, "logical_start": 1000, "length": 2})
+    b = eng.execute({"kind": "alloc", "volume_id": 2, "logical_start": 1000, "length": 2})
+    a_ps, b_ps = a["physical_start"], b["physical_start"]
+    view = eng.create_snapshot("s1", 100)
+    check("snapshot created with seq", view["created_seq"] == 100)
+    check("snapshot covers all segments",
+          sum(len(v) for v in view["volumes"].values()) ==
+          sum(len(v) for v in eng.volumes.values()))
+    # Free volume 2 -> physical blocks reclaimed but pinned by the snapshot.
+    fr = eng.execute({"kind": "free", "volume_id": 2, "logical_start": 1000, "length": 2})
+    check("free while snapshot live ok", fr["ok"])
+    iso = eng.isolated_extents()
+    covered = set()
+    for e in iso:
+        covered.update(range(e["start"], e["start"] + e["len"]))
+    check("freed blocks isolated", set(range(b_ps, b_ps + 2)) <= covered, iso)
+    free = eng.free_extents()
+    free_covered = set()
+    for e in free:
+        free_covered.update(range(e["start"], e["start"] + e["len"]))
+    check("isolated blocks not allocatable", not (set(range(b_ps, b_ps + 2)) & free_covered))
+    check("snapshot segment still in place",
+          any(s["ps"] == a_ps for s in eng.volumes[1]), eng.volumes[1])
+
+    # Compaction must not move the snapshot's segment nor use isolated blocks.
+    cmp = eng.compact()
+    moved_a = any(m["volume_id"] == 1 and m["ls"] == 1000 for m in cmp["moves"])
+    check("compact keeps snapshot segment fixed", not moved_a, cmp["moves"])
+    used = eng.used_blocks()
+    check("compact never allocates isolated blocks", not (used & set(range(b_ps, b_ps + 2))))
+    check("compact reports pinned blocks", cmp["pinned_blocks"] >= 4, cmp["pinned_blocks"])
+
+    # Release: isolated blocks return to the free pool, snapshot gone.
+    released = eng.release_snapshot("s1")
+    check("release returns snapshot record", released is not None)
+    check("no isolated extents after release", eng.isolated_extents() == [])
+    check("released blocks allocatable",
+          any(e["start"] <= b_ps < e["start"] + e["len"] for e in eng.free_extents()))
+    check("unknown snapshot release is None", eng.release_snapshot("nope") is None)
+
+    # Replay reproduces snapshot lifecycle exactly.
+    baseline = build_baseline_state()
+    events = [
+        {"seq": 43, "volume_id": 1, "params": {"kind": "alloc", "volume_id": 1,
+                                               "logical_start": 1000, "length": 2},
+         "volume_after": a["segments_after"]},
+        {"seq": 44, "volume_id": 1, "kind": "snapshot", "snapshot_id": "s1",
+         "snapshot": {"id": "s1", "created_seq": 44, "volumes": view["volumes"]}},
+        {"seq": 45, "volume_id": 1, "kind": "release_snapshot", "snapshot_id": "s1"},
+    ]
+    rep = replay_queue(baseline, events, method="snapshot")
+    check("replay snapshot lifecycle equals live",
+          canonical_map(rep["state"]) == canonical_map(
+              {"volumes": {str(v): s for v, s in eng.volumes.items()}}))
+    bad = events[:2] + [{"seq": 46, "volume_id": 0, "kind": "release_snapshot",
+                         "snapshot_id": "missing"}]
+    try:
+        replay_queue(baseline, bad)
+        check("replay unknown snapshot raises", False)
+    except ValueError:
+        check("replay unknown snapshot raises", True)
+
+
+def test_compaction() -> None:
+    eng = fresh_engine()
+    # Fragment the pool: allocate then punch holes so free space is scattered.
+    for i in range(20):
+        eng.execute({"kind": "alloc", "volume_id": 1, "logical_start": 1000 + i * 4,
+                     "length": 2})
+    for i in range(0, 20, 2):
+        eng.execute({"kind": "free", "volume_id": 1,
+                     "logical_start": 1000 + i * 4, "length": 2})
+    before_used = eng.used_blocks()
+    before_free = eng.free_extents()
+    cmp = eng.compact()
+    check("compaction changes fragmented pool", cmp["changed"], cmp["move_count"])
+    check("compaction preserves used block count",
+          len(eng.used_blocks()) == len(before_used),
+          (len(before_used), len(eng.used_blocks())))
+    after_free = eng.free_extents()
+    check("compaction yields single contiguous free extent",
+          len(after_free) == 1 and after_free[0]["start"] + after_free[0]["len"] == 256,
+          after_free)
+    check("compaction improved contiguity", len(after_free) < len(before_free))
+    # Logical ranges must never change.
+    lc_before = {v: eng.logical_coverage(v) for v in eng.volumes}
+    eng.compact()
+    check("idempotent compaction reports no change", eng.compact()["changed"] is False)
+    check("logical coverage unchanged",
+          {v: eng.logical_coverage(v) for v in eng.volumes} == lc_before)
+
+
 def main() -> int:
     test_baseline()
     test_alloc_merge()
     test_middle_split_and_reuse()
     test_cross_segment()
+    test_snapshot_isolation()
+    test_compaction()
     test_randomized_invariants_and_replay()
     print("\n" + ("=" * 60))
     if FAILURES:
